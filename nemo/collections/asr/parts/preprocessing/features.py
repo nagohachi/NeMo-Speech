@@ -522,8 +522,11 @@ class FilterbankFeatures(nn.Module):
 
         The sizes of the computation (the guarded signal, the frame count, the longest utterance)
         come from a host copy of ``seq_len``: ``host_seq_len`` (a CPU tensor or a sequence of ints) when the caller
-        has one, which it vouches equals ``seq_len`` with ``cu_seqlens`` its prefix sum, so that no device read
-        is needed; otherwise one device read that also validates ``seq_len`` against ``cu_seqlens``.
+        has one, so that no device read is needed; otherwise one device read that also validates ``seq_len``
+        against ``cu_seqlens``. ``host_seq_len`` is checked on the host only (its shape, no negative length, a sum
+        equal to the number of samples): comparing it with ``seq_len`` and ``cu_seqlens`` would read them back
+        from the device. The caller is responsible for it being equal to ``seq_len`` with ``cu_seqlens`` its prefix
+        sum; a copy that differs gives wrong utterance boundaries without an error.
         The output carries the host copy of its frame counts (``PackedEncoderActivations.host_lengths``).
         """
         seq_len, cu_seqlens, host_seq_len = _validate_packed_waveforms(x, seq_len, cu_seqlens, host_seq_len)
@@ -750,7 +753,8 @@ def _validate_packed_waveforms(x, seq_len, cu_seqlens, host_seq_len=None):
     seq_len = seq_len.to(torch.int64)
     cu_seqlens = cu_seqlens.to(torch.int64)
     if host_seq_len is not None:
-        # the caller's host copy, checked on the host; that it matches the device metadata is the caller's contract
+        # the caller's host copy, checked on the host only (see forward_packed): that it matches the device
+        # metadata is the caller's responsibility, since comparing them would read the device values back
         host_seq_len = torch.as_tensor(host_seq_len, dtype=torch.int64)
         if host_seq_len.device.type != "cpu" or host_seq_len.shape != seq_len.shape:
             raise ValueError(

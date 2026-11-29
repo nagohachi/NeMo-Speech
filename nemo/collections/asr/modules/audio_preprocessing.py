@@ -108,9 +108,11 @@ class AudioPreprocessor(NeuralModule, ABC):
             length: Per-waveform sample counts with shape `(B,)`.
             input_signal_cu_seqlens: Cumulative sample offsets with shape `(B + 1,)`.
             host_length: `length` on the host (a CPU tensor or a sequence of ints), when the caller knows it,
-                for example from the data loader; the caller vouches that it equals `length`
-                and that `input_signal_cu_seqlens` is its prefix sum.
-                With it the frontend needs no device read; without it, it reads and validates `length` once.
+                for example from the data loader. With it the frontend needs no device read; without it, it reads
+                and validates `length` once. It is checked on the host only (shape, no negative length, the sum
+                of the samples), not against `length`: the caller is responsible for it being equal to `length`,
+                with `input_signal_cu_seqlens` its prefix sum, and a copy that differs gives wrong utterance
+                boundaries without an error.
 
         Returns:
             Packed time-major features and their sequence metadata, including a host copy of the frame counts.
