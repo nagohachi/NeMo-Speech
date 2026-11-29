@@ -183,6 +183,7 @@ which speeds up the training step; evaluation and decoding run the padded forwar
 The first training steps take longer while the layers compile; batches of other sizes reuse the compiled layers.
 The values differ from the uncompiled layers by floating-point rounding, and dropout draws other random masks.
 The option cannot be combined with activation checkpointing of the encoder layers: the encoder raises an error.
+It needs a PyTorch whose ``torch._dynamo.config`` has ``optimize_ddp`` (written for torch 2.12): with another, the encoder and the decoder raise an error when they are built.
 
 .. _rnn-encoder-api:
 

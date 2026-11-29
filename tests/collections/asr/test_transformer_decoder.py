@@ -456,9 +456,11 @@ class TestCompiledPackedTransformerDecoder:
             grads[role] = {name: p.grad.clone() for name, p in decoder.named_parameters() if p.grad is not None}
         torch.testing.assert_close(outputs["compiled"], outputs["eager"], rtol=1e-4, atol=1e-5)
         assert grads["compiled"].keys() == grads["eager"].keys()
-        scale = max(float(grad.abs().max()) for grad in grads["eager"].values())
+        max_reference_grad = max(float(grad.abs().max()) for grad in grads["eager"].values())
         for name, eager_grad in grads["eager"].items():
-            torch.testing.assert_close(grads["compiled"][name], eager_grad, rtol=1e-4, atol=1e-5 * scale, msg=name)
+            torch.testing.assert_close(
+                grads["compiled"][name], eager_grad, rtol=1e-4, atol=1e-5 * max_reference_grad, msg=name
+            )
 
     @pytest.mark.unit
     def test_compiled_layers_refuse_a_pytorch_without_optimize_ddp_at_construction(self, monkeypatch):
@@ -483,7 +485,7 @@ class TestCompiledPackedTransformerDecoder:
         torch.manual_seed(1)
         sizes = dict(vocab_size=11, hidden_size=64, num_layers=2, inner_size=96, num_attention_heads=2)
         decoder = _composed_decoder(compile_packed_layers=True, ffn_dropout=0.1, **sizes).cuda().train()
-        graphs = []
+        unique_graph_counts = []
         for input_lengths, encoder_lengths in (
             ([30, 17, 2], [200, 45, 130]),
             ([12, 25], [90, 160]),
@@ -498,6 +500,6 @@ class TestCompiledPackedTransformerDecoder:
                     *_packed_inputs(input_ids, input_lengths, encoder_states, encoder_lengths)
                 )
             packed.float().square().sum().backward()
-            graphs.append(counters["stats"]["unique_graphs"])
-        assert graphs[2] == graphs[1], graphs
+            unique_graph_counts.append(counters["stats"]["unique_graphs"])
+        assert unique_graph_counts[2] == unique_graph_counts[1], unique_graph_counts
         assert not counters["graph_break"], dict(counters["graph_break"])

@@ -693,9 +693,11 @@ class TestPackedConformerEncoder:
                 grads[role] = {name: p.grad.clone() for name, p in encoder.named_parameters() if p.grad is not None}
             torch.testing.assert_close(outputs["compiled"], outputs["eager"], rtol=1e-4, atol=1e-5)
             assert grads["compiled"].keys() == grads["eager"].keys()
-            scale = max(float(grad.abs().max()) for grad in grads["eager"].values())
+            max_reference_grad = max(float(grad.abs().max()) for grad in grads["eager"].values())
             for name, eager_grad in grads["eager"].items():
-                torch.testing.assert_close(grads["compiled"][name], eager_grad, rtol=1e-4, atol=1e-5 * scale, msg=name)
+                torch.testing.assert_close(
+                    grads["compiled"][name], eager_grad, rtol=1e-4, atol=1e-5 * max_reference_grad, msg=name
+                )
 
     @pytest.mark.unit
     @pytest.mark.gpu
@@ -710,25 +712,36 @@ class TestPackedConformerEncoder:
         torch.manual_seed(5)
         options = dict(self_attention_model=self_attention_model, dropout=0.1)
         encoder = _packed_encoder(compile_packed_layers=True, **options).cuda().train()
-        reference = _packed_encoder(**options).cuda().eval()
-        graphs = []
+        unique_graph_counts = []
         for lengths in ([40, 26], [33, 18, 61], [50, 7, 12, 90]):
             lengths = torch.tensor(lengths, device="cuda")
             features = _packed_test_features(lengths, dtype=torch.float32, device="cuda").transpose(1, 2)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 out = encoder.forward_sequence_packed(pack_encoder_output(features, lengths))
             out.data.float().square().sum().backward()
-            graphs.append(counters["stats"]["unique_graphs"])
-        assert graphs[2] == graphs[1], graphs
+            unique_graph_counts.append(counters["stats"]["unique_graphs"])
+        assert unique_graph_counts[2] == unique_graph_counts[1], unique_graph_counts
         assert not counters["graph_break"], dict(counters["graph_break"])
-        # without dropout (eval mode) the compiled layers give the eager result up to bfloat16 rounding,
-        # compared in norm: the fused kernels round single elements differently
-        reference.load_state_dict(encoder.state_dict())
-        encoder.eval()
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+    @pytest.mark.parametrize("self_attention_model", ["rel_pos", "rope"])
+    def test_compiled_layers_match_eager_on_cuda_in_bfloat16(self, self_attention_model):
+        """Check that on CUDA without dropout (evaluation mode) the compiled layers give the eager result up to
+        bfloat16 rounding, compared in norm: the fused kernels round single elements differently."""
+        torch._dynamo.reset()
+        torch.manual_seed(5)
+        options = dict(self_attention_model=self_attention_model, dropout=0.1)
+        compiled_encoder = _packed_encoder(compile_packed_layers=True, **options).cuda().eval()
+        eager_encoder = _packed_encoder(**options).cuda().eval()
+        eager_encoder.load_state_dict(compiled_encoder.state_dict())
+        lengths = torch.tensor([50, 7, 12, 90], device="cuda")
+        features = _packed_test_features(lengths, dtype=torch.float32, device="cuda").transpose(1, 2)
+        packed = pack_encoder_output(features, lengths)
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            packed = pack_encoder_output(features, lengths)
-            compiled_out = encoder.forward_sequence_packed(packed).data.float()
-            eager_out = reference.forward_sequence_packed(packed).data.float()
+            compiled_out = compiled_encoder.forward_sequence_packed(packed).data.float()
+            eager_out = eager_encoder.forward_sequence_packed(packed).data.float()
         assert (compiled_out - eager_out).norm() <= 1e-2 * eager_out.norm()
 
     @pytest.mark.unit
