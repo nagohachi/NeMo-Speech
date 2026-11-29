@@ -223,9 +223,19 @@ class ProfilingBatchGenerator:
     def _get_seq_length(item: dict, input_seq_length: int, output_seq_length: int) -> int:
         """Return the length of a schema item: a fixed int, or the input or output length of the batch."""
         length = item["seq_length"]
+        if isinstance(length, bool) or not isinstance(length, (int, str)):
+            raise ValueError(
+                f"seq_length of {item.get('name')!r} must be 'input', 'output' or an int, got {length!r}."
+            )
         if isinstance(length, int):
+            if length < 1:
+                raise ValueError(f"seq_length of {item.get('name')!r} must be at least 1, got {length}.")
             return length
-        return {"input": input_seq_length, "output": output_seq_length}[length]
+        if length not in ("input", "output"):
+            raise ValueError(
+                f"seq_length of {item.get('name')!r} must be 'input', 'output' or an int, got {length!r}."
+            )
+        return input_seq_length if length == "input" else output_seq_length
 
 
 class FloatList(click.Option):

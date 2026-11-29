@@ -40,6 +40,22 @@ def load_oomptimizer():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("seq_length,expected", [("input", 16000), ("output", 12), (1, 1), (5, 5)])
+def test_seq_length_of_a_schema_item(oomptimizer, seq_length, expected):
+    """Check that a schema item gets the input or output length of the bucket, or its own integer length."""
+    item = {"name": "x", "seq_length": seq_length}
+    assert oomptimizer.ProfilingBatchGenerator._get_seq_length(item, 16000, 12) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("seq_length", [0, -1, True, "inptu", 1.5, None])
+def test_seq_length_refuses_values_it_cannot_use(oomptimizer, seq_length):
+    """Check that a length below 1, a bool, an unknown name and other types raise ValueError."""
+    with pytest.raises(ValueError, match="seq_length of 'x'"):
+        oomptimizer.ProfilingBatchGenerator._get_seq_length({"name": "x", "seq_length": seq_length}, 16000, 12)
+
+
+@pytest.mark.unit
 def test_aed_oomptimizer_batch_has_the_bucket_sizes_and_a_one_token_prompt(asr_model, oomptimizer):
     """Check that the items that follow the bucket get the input and output lengths, and the prompt one token."""
     generator = oomptimizer.ProfilingBatchGenerator(asr_model.oomptimizer_schema, start_batch_size=3, device="cpu")
