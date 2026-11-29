@@ -1333,8 +1333,14 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
                 },
                 {"name": "transcript", "type": "dummy"},
                 {"name": "transcript_lens", "type": "dummy"},
-                {"name": "prompt", "type": "dummy"},
-                # a one-token prompt, which training_step reads with use_loss_mask_for_prompt
+                # a one-token prompt, the shortest: with use_loss_mask_for_prompt (which reads prompt_lens) its loss
+                # mask leaves every transcript token in the loss, the most memory the training step can take
+                {
+                    "name": "prompt",
+                    "type": NeuralType(("B", "T"), LabelsType()),
+                    "seq_length": 1,
+                    "vocab_size": self.tokenizer.vocab_size,
+                },
                 {"name": "prompt_lens", "type": NeuralType(("B",), LengthsType()), "seq_length": 1},
             ],
         }
