@@ -878,6 +878,13 @@ else uses the PyTorch path, as do tracing and export. Use ``use_triton`` to cont
 Asking for ``use_triton: true`` on a configuration the kernels do not cover logs a warning and falls back to PyTorch.
 Asking for it without Triton installed raises on the first forward pass that would have used the kernels.
 
+The same ``use_triton`` switches the Triton kernel of the depthwise convolution in the ``ConformerConvolution``
+modules when the encoder runs ``forward_sequence_packed`` (sequence-packed training). That kernel convolves the frame
+rows of the packed batch; without it, the packed forward scatters the frames into padded slots for PyTorch's
+convolution. It covers the depthwise convolution the module builds (``CausalConv1D``, stride 1, no dilation) on CUDA
+inputs. It accumulates in float32 and keeps the weight in float32 under autocast, so in bfloat16 or float16 its
+rounding differs slightly from the PyTorch form; ``use_triton: false`` returns to that form.
+
 
 Per-Stage Time Strides in Convolutional Subsampling
 ---------------------------------------------------

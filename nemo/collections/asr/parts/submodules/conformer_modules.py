@@ -385,6 +385,10 @@ class ConformerConvolution(nn.Module):
         norm_eps: epsilon of the normalization layer
     """
 
+    # the Triton kernel of ``forward_packed``'s depthwise convolution: None uses it whenever Triton is installed, False
+    # never; ``ConformerEncoder`` sets it from its ``use_triton``, the switch of its subsampling kernels
+    use_triton: bool | None = None
+
     def __init__(
         self,
         d_model,
@@ -548,7 +552,7 @@ class ConformerConvolution(nn.Module):
             for parameter in self.depthwise_conv.parameters():
                 anchor = anchor + parameter.sum().to(anchor.dtype) * 0.0
             x = x + anchor
-        elif _should_run_packed_depthwise_kernel(self.depthwise_conv, x):
+        elif _should_run_packed_depthwise_kernel(self.depthwise_conv, x, use_triton=self.use_triton):
             # the same convolution on the frame rows: a tap that leaves its utterance reads zero
             depthwise_conv_module = self.depthwise_conv
             x = run_packed_depthwise_conv1d(
@@ -653,15 +657,19 @@ class ConformerFeedForward(nn.Module):
                 nn.init.uniform_(self.linear2.bias, -ffn2_max, ffn2_max)
 
 
-def _should_run_packed_depthwise_kernel(conv_module: nn.Module, x: torch.Tensor) -> bool:
+def _should_run_packed_depthwise_kernel(
+    conv_module: nn.Module, x: torch.Tensor, *, use_triton: bool | None = None
+) -> bool:
     """Check whether ``ConformerConvolution.forward_packed`` runs ``conv_module`` with the Triton kernel of packed
     rows.
 
     The kernel covers the depthwise convolution the module builds (``CausalConv1D``, stride 1, no dilation,
-    zero padding) on CUDA when Triton is installed; other cases take the gapped-slot form.
+    zero padding) on CUDA; other cases take the gapped-slot form. ``use_triton`` has the meaning of the encoder's
+    option of that name: None uses the kernel when Triton is installed, False never, True even without Triton,
+    which then raises at the launch.
     """
     return (
-        TRITON_AVAILABLE
+        (TRITON_AVAILABLE if use_triton is None else use_triton)
         and x.is_cuda
         and isinstance(conv_module, CausalConv1D)
         and conv_module.groups == conv_module.in_channels == conv_module.out_channels

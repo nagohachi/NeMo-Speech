@@ -127,8 +127,8 @@ def _run_conv_backward(
             partial_sums,
             x.shape[0],
             num_channels,
-            KERNEL=kernel_size,
-            LEFT=left_padding,
+            KERNEL_SIZE=kernel_size,
+            LEFT_PADDING=left_padding,
             TAPS_PAD=padded_num_taps,
             ROWS_PER_PROGRAM=_ROWS_PER_PROGRAM,
         )
@@ -184,8 +184,8 @@ def _launch_shifted_rows(src, weight, bias, token_slots, out, left_padding, *, m
             out,
             num_rows,
             num_channels,
-            KERNEL=weight.shape[2],
-            LEFT=left_padding,
+            KERNEL_SIZE=weight.shape[2],
+            LEFT_PADDING=left_padding,
             SIGN=-1 if mirrored else 1,
             HAS_BIAS=bias is not None,
         )
@@ -205,7 +205,7 @@ def _make_weight_grad_configs():
     ]
 
 
-@triton.autotune(configs=_make_row_configs(), key=["num_channels", "KERNEL", "SIGN", "HAS_BIAS"])
+@triton.autotune(configs=_make_row_configs(), key=["num_channels", "KERNEL_SIZE", "SIGN", "HAS_BIAS"])
 @triton.jit
 def _sum_shifted_rows_kernel(
     src_ptr,
@@ -215,14 +215,14 @@ def _sum_shifted_rows_kernel(
     out_ptr,
     num_rows,
     num_channels,
-    KERNEL: tl.constexpr,
-    LEFT: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    LEFT_PADDING: tl.constexpr,
     SIGN: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    """Compute ``out[t] = bias + sum_k weight[:, k] * src[t + SIGN * (k - LEFT)]`` over the taps inside the utterance.
+    """Compute ``out[t] = bias + sum_k weight[:, k] * src[t + SIGN * (k - LEFT_PADDING)]`` over the taps inside the utterance.
 
     SIGN 1 is the convolution, SIGN -1 its transpose (the input gradient from the output gradient).
     """
@@ -232,14 +232,14 @@ def _sum_shifted_rows_kernel(
     valid_channel_mask = cols < num_channels
     slots = tl.load(slots_ptr + rows, mask=valid_row_mask, other=0)
     acc = tl.zeros((BLOCK_T, BLOCK_C), dtype=tl.float32)
-    for tap in tl.static_range(KERNEL):
-        shift = SIGN * (tap - LEFT)
+    for tap in tl.static_range(KERNEL_SIZE):
+        shift = SIGN * (tap - LEFT_PADDING)
         src_rows = rows + shift
         same_utterance_mask = valid_row_mask & (src_rows >= 0) & (src_rows < num_rows)
         src_slots = tl.load(slots_ptr + src_rows, mask=same_utterance_mask, other=0)
         # the frame `shift` rows away belongs to the same utterance exactly when it sits `shift` slots away
         same_utterance_mask = same_utterance_mask & (src_slots - slots == shift)
-        weight_taps = tl.load(weight_ptr + cols * KERNEL + tap, mask=valid_channel_mask, other=0.0).to(tl.float32)
+        weight_taps = tl.load(weight_ptr + cols * KERNEL_SIZE + tap, mask=valid_channel_mask, other=0.0).to(tl.float32)
         offsets = src_rows.to(tl.int64)[:, None] * num_channels + cols[None, :]
         values = tl.load(src_ptr + offsets, mask=same_utterance_mask[:, None] & valid_channel_mask[None, :], other=0.0)
         acc += values.to(tl.float32) * weight_taps[None, :]
@@ -251,7 +251,7 @@ def _sum_shifted_rows_kernel(
     )
 
 
-@triton.autotune(configs=_make_weight_grad_configs(), key=["num_channels", "KERNEL"])
+@triton.autotune(configs=_make_weight_grad_configs(), key=["num_channels", "KERNEL_SIZE"])
 @triton.jit
 def _sum_weight_grad_kernel(
     x_ptr,
@@ -260,14 +260,14 @@ def _sum_weight_grad_kernel(
     partial_ptr,
     num_rows,
     num_channels,
-    KERNEL: tl.constexpr,
-    LEFT: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    LEFT_PADDING: tl.constexpr,
     TAPS_PAD: tl.constexpr,
     ROWS_PER_PROGRAM: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    """Write rows ``k < KERNEL`` of the partial, ``sum_t grad[t] * x[t + k - LEFT]`` over the taps inside the
-    utterance, and row ``KERNEL``, ``sum_t grad[t]``; the remaining rows up to TAPS_PAD are zero.
+    """Write rows ``k < KERNEL_SIZE`` of the partial, ``sum_t grad[t] * x[t + k - LEFT_PADDING]`` over the taps inside the
+    utterance, and row ``KERNEL_SIZE``, ``sum_t grad[t]``; the remaining rows up to TAPS_PAD are zero.
 
     One frame per iteration: its gradient row times the window of input rows its taps read, added to a
     ``(TAPS_PAD, BLOCK_C)`` accumulator, so no reduction across rows is needed until the partials are summed.
@@ -275,7 +275,7 @@ def _sum_weight_grad_kernel(
     cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     valid_channel_mask = cols < num_channels
     taps = tl.arange(0, TAPS_PAD)
-    shifts = taps - LEFT
+    shifts = taps - LEFT_PADDING
     acc = tl.zeros((TAPS_PAD, BLOCK_C), dtype=tl.float32)
     bias_acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
     first_row = tl.program_id(0) * ROWS_PER_PROGRAM
@@ -287,13 +287,13 @@ def _sum_weight_grad_kernel(
             grad_ptr + row.to(tl.int64) * num_channels + cols, mask=valid_row_mask & valid_channel_mask, other=0.0
         ).to(tl.float32)
         src_rows = row + shifts
-        same_utterance_mask = valid_row_mask & (taps < KERNEL) & (src_rows >= 0) & (src_rows < num_rows)
+        same_utterance_mask = valid_row_mask & (taps < KERNEL_SIZE) & (src_rows >= 0) & (src_rows < num_rows)
         src_slots = tl.load(slots_ptr + src_rows, mask=same_utterance_mask, other=0)
         same_utterance_mask = same_utterance_mask & (src_slots - slot == shifts)
         offsets = src_rows.to(tl.int64)[:, None] * num_channels + cols[None, :]
         window = tl.load(x_ptr + offsets, mask=same_utterance_mask[:, None] & valid_channel_mask[None, :], other=0.0)
         acc += window.to(tl.float32) * grad[None, :]
         bias_acc += grad
-    acc += tl.where(taps[:, None] == KERNEL, bias_acc[None, :], 0.0)
+    acc += tl.where(taps[:, None] == KERNEL_SIZE, bias_acc[None, :], 0.0)
     offsets = (tl.program_id(0) * TAPS_PAD + taps[:, None]).to(tl.int64) * num_channels + cols[None, :]
     tl.store(partial_ptr + offsets, acc, mask=valid_channel_mask[None, :])

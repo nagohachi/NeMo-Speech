@@ -632,8 +632,9 @@ class TestPackedConformerConvolution:
     @pytest.mark.unit
     def test_packed_row_kernel_runs_only_the_depthwise_convolution_it_covers(self, monkeypatch):
         """Check the choice of the packed row kernel: a CausalConv1D depthwise convolution of the module on CUDA
-        with Triton; the CPU, a missing Triton, another convolution class, a stride or a dilation take the gapped
-        form. A stand-in tensor carries ``is_cuda``, so the check runs without a GPU."""
+        with Triton; the CPU, a missing Triton, use_triton=False, another convolution class, a stride, a dilation, the
+        groups or the padding of a different convolution take the gapped form; use_triton=True asks for the kernel
+        even without Triton. A stand-in tensor carries ``is_cuda``, so the check runs without a GPU."""
         monkeypatch.setattr(conformer_modules_module, "TRITON_AVAILABLE", True)
         cuda_x, cpu_x = SimpleNamespace(is_cuda=True), torch.zeros(1)
         runs_kernel = conformer_modules_module._should_run_packed_depthwise_kernel
@@ -646,10 +647,21 @@ class TestPackedConformerConvolution:
             CausalConv1D(8, 8, 9, stride=2, padding=None, groups=8),
             CausalConv1D(8, 8, 9, dilation=2, padding=None, groups=8),
             CausalConv1D(8, 8, 9, padding=[4, 4], groups=1),
+            CausalConv1D(8, 8, 9, padding=1, groups=8),  # an output longer than the input
         ):
             assert not runs_kernel(conv, cuda_x), conv
+        assert not runs_kernel(depthwise, cuda_x, use_triton=False)
         monkeypatch.setattr(conformer_modules_module, "TRITON_AVAILABLE", False)
         assert not runs_kernel(depthwise, cuda_x)
+        assert runs_kernel(depthwise, cuda_x, use_triton=True)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("use_triton", [None, False, True])
+    def test_encoder_use_triton_reaches_the_packed_conv_modules(self, use_triton):
+        """Check that the encoder's use_triton, the switch of its subsampling kernels, also switches the packed row
+        kernel of its ConformerConvolution modules."""
+        encoder = ConformerEncoder(feat_in=10, n_layers=2, d_model=8, use_triton=use_triton)
+        assert [layer.conv.use_triton for layer in encoder.layers] == [use_triton, use_triton]
 
     @pytest.mark.unit
     @pytest.mark.gpu

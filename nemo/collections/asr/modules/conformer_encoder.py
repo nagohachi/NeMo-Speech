@@ -35,7 +35,11 @@ from nemo.collections.asr.parts.packed_sequence import (
 )
 from nemo.collections.asr.parts.preprocessing.features import ZERO_LEVEL_SPEC_DB_VAL
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
-from nemo.collections.asr.parts.submodules.conformer_modules import ConformerLayer, build_self_attention
+from nemo.collections.asr.parts.submodules.conformer_modules import (
+    ConformerConvolution,
+    ConformerLayer,
+    build_self_attention,
+)
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     LocalAttRelPositionalEncoding,
     MultiHeadAttention,
@@ -101,8 +105,9 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         subsampling_conv_channels (int): the size of the convolutions in the subsampling module
             Defaults to -1 which would set it to d_model.
         use_triton (bool, Optional): use the fused Triton subsampling kernels, for CUDA input with
-            'dw_striding' subsampling. Defaults to None, enabling them whenever Triton is
-            installed. Export always uses the PyTorch path.
+            'dw_striding' subsampling, and the Triton kernel of the depthwise convolution of the
+            ``ConformerConvolution`` modules in ``forward_sequence_packed``. Defaults to None, enabling them
+            whenever Triton is installed. Export always uses the PyTorch path.
         packed_rel_pos_attention (str): the backend of 'rel_pos' attention over packed sequences
             (``forward_sequence_packed``) on CUDA: 'triton', the fused attention kernel with attention
             dropout wherever Triton is installed (FlexAttention otherwise), or 'flex', FlexAttention always,
@@ -587,6 +592,10 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 norm=norm,
             )
             self.layers.append(layer)
+        for layer in self.layers:
+            if isinstance(layer.conv, ConformerConvolution):
+                # one switch for the Triton kernels of the encoder: the subsampling and the packed depthwise conv
+                layer.conv.use_triton = use_triton
         if self.layers and conv is not None:
             # the conv block decides the kernel and the context, whatever its form; the streaming caches follow
             # the module it built
