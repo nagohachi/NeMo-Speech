@@ -143,6 +143,8 @@ def test_training_loss_with_a_transcript_too_long_for_its_frames(asr_model, cuts
 
 @pytest.mark.unit
 def test_change_vocabulary_rebuilds_the_ctc_head(asr_model_ctc):
+    """Check that change_vocabulary rebuilds the CTC head and its blank for the new vocabulary, with the configured
+    reduction."""
     old_classes = asr_model_ctc.ctc_decoder.num_classes_with_blank
     tokenizer_cfg = asr_model_ctc.cfg.tokenizer.copy()
     with open_dict(tokenizer_cfg):
@@ -181,6 +183,7 @@ def test_model_without_aux_ctc_has_no_ctc_head(asr_model):
 
 @pytest.mark.unit
 def test_aux_ctc_refuses_keys_it_does_not_read(asr_model):
+    """Check that an aux_ctc key that the model does not read, such as a decoder config, raises at construction."""
     cfg = asr_model.cfg.copy()
     with open_dict(cfg):
         cfg.aux_ctc = {"ctc_loss_weight": 0.3, "decoder": {"feat_in": 128}}
@@ -203,6 +206,7 @@ def test_aux_ctc_refuses_keys_it_does_not_read(asr_model):
     ],
 )
 def test_aux_ctc_rejects_values_it_cannot_apply(asr_model, aux_ctc_config, message):
+    """Check that an aux_ctc value the model cannot apply as written raises at construction with a message."""
     cfg = asr_model.cfg.copy()
     with open_dict(cfg):
         cfg.aux_ctc = aux_ctc_config
