@@ -468,6 +468,20 @@ def test_model_builds_from_a_config_with_training_data(tmp_path, asr_model, cuts
 
 
 @pytest.mark.unit
+def test_model_build_refuses_an_encoder_without_a_packed_forward(tmp_path, monkeypatch, asr_model, cuts):
+    """Check that building the model from a config with packed train_ds refuses an encoder without
+    forward_sequence_packed: the setup inside ModelPT.__init__ runs before the encoder exists, so __init__ checks it.
+    """
+    monkeypatch.delattr(type(asr_model.encoder), "forward_sequence_packed")
+    cfg = asr_model.cfg.copy()
+    with open_dict(cfg):
+        cfg.train_ds = _make_loader_config(_save_cuts(cuts, tmp_path), pin_memory=False)
+        cfg.train_ds.pack_sequences = True
+    with pytest.raises(ValueError, match="forward_sequence_packed"):
+        EncDecMultiTaskModel(cfg=cfg)
+
+
+@pytest.mark.unit
 def test_packed_training_loader_through_model_setup(tmp_path, monkeypatch, asr_model, cuts):
     """Check that the model setup's training loader (a worker process, collation of 3 cuts) yields the packed batch."""
     path = _save_cuts(cuts, tmp_path)
