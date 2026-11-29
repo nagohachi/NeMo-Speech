@@ -455,6 +455,19 @@ def test_packed_training_refuses_adapters_on_the_ctc_head(asr_model_ctc):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("pack_sequences", [False, True])
+def test_model_builds_from_a_config_with_training_data(tmp_path, asr_model, cuts, pack_sequences):
+    """Check that the model builds from a config with train_ds, padded or packed: ModelPT.__init__ sets up the
+    training data before the encoder exists, so the setup checks must not need it there."""
+    cfg = asr_model.cfg.copy()
+    with open_dict(cfg):
+        cfg.train_ds = _make_loader_config(_save_cuts(cuts, tmp_path), pin_memory=False)
+        cfg.train_ds.pack_sequences = pack_sequences
+    model = EncDecMultiTaskModel(cfg=cfg)
+    assert model._train_dl is not None
+
+
+@pytest.mark.unit
 def test_packed_training_loader_through_model_setup(tmp_path, monkeypatch, asr_model, cuts):
     """Check that the model setup's training loader (a worker process, collation of 3 cuts) yields the packed batch."""
     path = _save_cuts(cuts, tmp_path)

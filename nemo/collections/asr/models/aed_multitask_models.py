@@ -274,6 +274,9 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
         # Using object.__setattr__ to bypass PyTorch's module registration
         object.__setattr__(self, 'timestamps_asr_model', timestamps_asr_model)
 
+        # the training data was set up by ModelPT.__init__ before the modules existed: check them now
+        _check_packed_training_modules(self.cfg.get("train_ds"), self.encoder, getattr(self, "ctc_decoder", None))
+
     def change_decoding_strategy(self, decoding_cfg: DictConfig):
         """
         Changes decoding strategy used during Multi Task decoding process.
@@ -676,9 +679,11 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
 
     def setup_training_data(self, train_data_config: Optional[DictConfig]):
 
-        _check_packed_training_config(
-            self.cfg, train_data_config, encoder=self.encoder, ctc_decoder=getattr(self, "ctc_decoder", None)
-        )
+        _check_packed_training_config(self.cfg, train_data_config)
+        # ModelPT.__init__ sets up the training data before __init__ builds the modules; __init__ checks them at its
+        # end, and a later setup (or a setup after a module change) checks them here
+        if "encoder" in self._modules:
+            _check_packed_training_modules(train_data_config, self.encoder, getattr(self, "ctc_decoder", None))
         # create audio-only data loader
         self._update_dataset_config(dataset_name='train', config=train_data_config)
         self._train_dl = self._setup_dataloader_from_config(config=train_data_config)
@@ -1692,16 +1697,29 @@ def _check_aux_ctc_config(aux_ctc_config) -> None:
         raise ValueError(f"aux_ctc.zero_infinity must be a bool, got {aux_ctc_config.get('zero_infinity')!r}.")
 
 
-def _check_packed_training_config(
-    model_config: DictConfig,
-    train_data_config: Optional[DictConfig],
-    *,
-    encoder: torch.nn.Module,
-    ctc_decoder: Optional[torch.nn.Module],
-):
+def _check_packed_training_config(model_config: DictConfig, train_data_config: Optional[DictConfig]):
     """Refuse, before any data is read, the settings that the sequence-packed training step does not support.
 
     ``train_ds.pack_sequences`` makes ``training_step`` run ``_run_packed_training_step`` on sequence-packed batches.
+    The checks read only the configs; ``_check_packed_training_modules`` checks the modules once they exist.
+    """
+    if not train_data_config or not train_data_config.get("pack_sequences", False):
+        return
+    transf_encoder_config = model_config.get("transf_encoder")
+    if transf_encoder_config is not None and transf_encoder_config.get("num_layers", 0) > 0:
+        raise ValueError("train_ds.pack_sequences: the Transformer encoder (transf_encoder) has no packed form.")
+    if model_config.loss.get("predict_last_k", 0):
+        raise ValueError(
+            "train_ds.pack_sequences: loss.predict_last_k would keep the last tokens of the whole packed batch, "
+            "not of each utterance. Set loss.predict_last_k to 0."
+        )
+
+
+def _check_packed_training_modules(
+    train_data_config: Optional[DictConfig], encoder: torch.nn.Module, ctc_decoder: Optional[torch.nn.Module]
+):
+    """Refuse an encoder or a CTC head that the sequence-packed training step cannot run.
+
     ``ctc_decoder`` is the head of the auxiliary CTC loss, or None without it.
     """
     if not train_data_config or not train_data_config.get("pack_sequences", False):
@@ -1715,14 +1733,6 @@ def _check_packed_training_config(
         raise ValueError(
             "train_ds.pack_sequences: the CTC head of aux_ctc has adapters, which its sequence-packed forward does "
             "not apply. Train with padded batches or without the adapters."
-        )
-    transf_encoder_config = model_config.get("transf_encoder")
-    if transf_encoder_config is not None and transf_encoder_config.get("num_layers", 0) > 0:
-        raise ValueError("train_ds.pack_sequences: the Transformer encoder (transf_encoder) has no packed form.")
-    if model_config.loss.get("predict_last_k", 0):
-        raise ValueError(
-            "train_ds.pack_sequences: loss.predict_last_k would keep the last tokens of the whole packed batch, "
-            "not of each utterance. Set loss.predict_last_k to 0."
         )
 
 
