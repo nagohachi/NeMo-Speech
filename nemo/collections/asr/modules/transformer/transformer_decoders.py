@@ -430,13 +430,9 @@ class TransformerDecoder(nn.Module):
         """
         if self.diagonal != 0:
             raise NotImplementedError("forward_packed implements the causal mask of diagonal 0.")
+        forward_block = compile_forward_packed() if self.compile_packed_layers else _forward_packed_block
         for layer in self.layers:
-            if self.compile_packed_layers:
-                decoder_states = compile_forward_packed()(
-                    layer, decoder_states, decoder_context, encoder_states, encoder_context
-                )
-            else:
-                decoder_states = layer.forward_packed(decoder_states, decoder_context, encoder_states, encoder_context)
+            decoder_states = forward_block(layer, decoder_states, decoder_context, encoder_states, encoder_context)
         if self.final_layer_norm is not None:
             decoder_states = self.final_layer_norm(decoder_states)
         return decoder_states
@@ -486,3 +482,8 @@ Register any additional information
 """
 if adapter_mixins.get_registered_adapter(TransformerDecoder) is None:
     adapter_mixins.register_adapter(base_class=TransformerDecoder, adapter_class=TransformerDecoderAdapter)
+
+
+def _forward_packed_block(block, *args):
+    """Call ``block.forward_packed(*args)``, the eager counterpart of ``compile_forward_packed()(block, *args)``."""
+    return block.forward_packed(*args)
