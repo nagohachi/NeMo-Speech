@@ -362,6 +362,8 @@ def _drop_token_ids(cuts: CutSet) -> CutSet:
     A batch leaves the dataloader worker by pickling, and every tensor in it crosses the process boundary on a
     file descriptor of its own: three per cut would exhaust the default limit of 1024 descriptors on batches of
     a few hundred cuts. ``cuts`` are copies (see ``_drop_in_memory_data``), so the cuts of the sampler keep theirs.
+    The fields are those that NeMo's prompt formatting attaches to a cut (``_TOKEN_ID_FIELDS``); ``mask`` among them
+    is its loss mask, so a custom field of that name with another use is dropped from the packed batch's cuts too.
     """
     for cut in cuts:
         custom_fields = getattr(cut, "custom", None)
