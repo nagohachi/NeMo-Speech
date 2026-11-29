@@ -118,18 +118,20 @@ def _run_conv_backward(
     num_programs = triton.cdiv(x.shape[0], _ROWS_PER_PROGRAM)
     partial_sums = torch.empty((num_programs, padded_num_taps, num_channels), dtype=torch.float32, device=x.device)
     grid = lambda meta: (num_programs, triton.cdiv(num_channels, meta["BLOCK_C"]))  # noqa: E731
-    _sum_weight_grad_kernel[grid](
-        x,
-        grad_out,
-        token_slots,
-        partial_sums,
-        x.shape[0],
-        num_channels,
-        KERNEL=kernel_size,
-        LEFT=left_padding,
-        TAPS_PAD=padded_num_taps,
-        ROWS_PER_PROGRAM=_ROWS_PER_PROGRAM,
-    )
+    # Triton launches in the current CUDA context, not on the tensors' device: pin it for the launch
+    with torch.cuda.device(x.device):
+        _sum_weight_grad_kernel[grid](
+            x,
+            grad_out,
+            token_slots,
+            partial_sums,
+            x.shape[0],
+            num_channels,
+            KERNEL=kernel_size,
+            LEFT=left_padding,
+            TAPS_PAD=padded_num_taps,
+            ROWS_PER_PROGRAM=_ROWS_PER_PROGRAM,
+        )
     total_sums = partial_sums.sum(dim=0)
     # outputs of a custom op may not alias each other: both gradients are copies out of total_sums
     grad_weight = total_sums[:kernel_size].t().to(weight.dtype, memory_format=torch.contiguous_format, copy=True)
@@ -172,19 +174,21 @@ def _launch_shifted_rows(src, weight, bias, token_slots, out, left_padding, *, m
         triton.cdiv(num_rows, meta["BLOCK_T"]),
         triton.cdiv(num_channels, meta["BLOCK_C"]),
     )  # noqa: E731
-    _sum_shifted_rows_kernel[grid](
-        src,
-        weight,
-        src if bias is None else bias,  # any pointer when HAS_BIAS is False
-        token_slots,
-        out,
-        num_rows,
-        num_channels,
-        KERNEL=weight.shape[2],
-        LEFT=left_padding,
-        SIGN=-1 if mirrored else 1,
-        HAS_BIAS=bias is not None,
-    )
+    # Triton launches in the current CUDA context, not on the tensors' device: pin it for the launch
+    with torch.cuda.device(src.device):
+        _sum_shifted_rows_kernel[grid](
+            src,
+            weight,
+            src if bias is None else bias,  # any pointer when HAS_BIAS is False
+            token_slots,
+            out,
+            num_rows,
+            num_channels,
+            KERNEL=weight.shape[2],
+            LEFT=left_padding,
+            SIGN=-1 if mirrored else 1,
+            HAS_BIAS=bias is not None,
+        )
 
 
 def _make_row_configs():

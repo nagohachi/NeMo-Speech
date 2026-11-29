@@ -14,6 +14,8 @@
 
 """The Triton depthwise conv1d of packed rows against the gapped-slot convolution it replaces."""
 
+import copy
+
 import pytest
 import torch
 from torch._dynamo.testing import CompileCounterWithBackend
@@ -151,6 +153,31 @@ def test_non_contiguous_input_and_bias_give_the_contiguous_result():
     expected = run_packed_depthwise_conv1d(x, weight, bias, layout.token_slots, conv_module.left_padding)
     actual = run_packed_depthwise_conv1d(strided_x, weight, strided_bias, layout.token_slots, conv_module.left_padding)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
+def test_runs_on_the_device_of_its_tensors_not_the_current_one():
+    """Check that with tensors on cuda:1 and cuda:0 current, the forward and backward kernels run on cuda:1 and give
+    the result of cuda:0. The result alone cannot show it: with peer access, a kernel launched on cuda:0 can read
+    cuda:1 memory, so the profiler gives the device of every kernel."""
+    conv_module, layout, x, grad = _make_case(48, 9, [4, 4], has_bias=True)
+    expected, expected_grads = _run_kernel(conv_module, layout, x, grad)
+    device = torch.device("cuda", 1)
+    conv_module = copy.deepcopy(conv_module).to(device)
+    with torch.cuda.device(0), torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profile:
+        x_on_device = x.detach().to(device).requires_grad_()
+        out = run_packed_depthwise_conv1d(
+            x_on_device, conv_module.weight, conv_module.bias, layout.token_slots.to(device), 4
+        )
+        grads = torch.autograd.grad(out, [x_on_device, conv_module.weight, conv_module.bias], grad.to(device))
+        torch.cuda.synchronize(device)
+    kernel_devices = {event.name: event.device_index for event in profile.events() if event.name.startswith("_sum_")}
+    assert set(kernel_devices) == {"_sum_shifted_rows_kernel", "_sum_weight_grad_kernel"}, kernel_devices
+    assert set(kernel_devices.values()) == {1}, kernel_devices
+    torch.testing.assert_close(out.cpu(), expected.cpu())
+    for actual, reference in zip(grads, expected_grads, strict=True):
+        torch.testing.assert_close(actual.cpu(), reference.cpu())
 
 
 def _calc_squared_conv_sum(x, weight, bias, token_slots):
