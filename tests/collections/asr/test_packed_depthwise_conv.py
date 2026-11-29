@@ -52,12 +52,12 @@ def test_matches_gapped_convolution_in_float32(num_channels, kernel_size, contex
     """Check the output and the input, weight and bias gradients against the float64 gapped-slot convolution, with
     the smallest gap the kernel needs (kernel_size - 1), a wider one, and slots aligned to 8 frames, whose gaps
     differ from utterance to utterance."""
-    conv, layout, x, grad = _make_case(
+    conv_module, layout, x, grad = _make_case(
         num_channels, kernel_size, context, has_bias, gap=kernel_size - 1 + extra_gap, alignment=alignment
     )
-    expected, expected_grads = _run_gapped(conv.double(), layout, x.double(), grad.double())
-    conv.float()
-    out, grads = _run_kernel(conv, layout, x, grad)
+    expected, expected_grads = _run_gapped(conv_module.double(), layout, x.double(), grad.double())
+    conv_module.float()
+    out, grads = _run_kernel(conv_module, layout, x, grad)
     _assert_close(out, expected, rtol=1e-5)
     for actual, reference in zip(grads, expected_grads, strict=True):
         _assert_close(actual, reference, rtol=1e-5)
@@ -68,12 +68,12 @@ def test_matches_gapped_convolution_in_float32(num_channels, kernel_size, contex
 def test_bf16_autocast_error_at_most_that_of_the_gapped_convolution(num_channels, kernel_size, context):
     """Check both forms under bfloat16 autocast against the float64 result: the kernel's error is at most 1.1 times the
     gapped convolution's (the kernel keeps the weight in float32, nn.Conv1d rounds it to bfloat16)."""
-    conv, layout, x, grad = _make_case(num_channels, kernel_size, context, has_bias=True)
-    expected, expected_grads = _run_gapped(conv.double(), layout, x.double(), grad.double())
-    conv.float()
+    conv_module, layout, x, grad = _make_case(num_channels, kernel_size, context, has_bias=True)
+    expected, expected_grads = _run_gapped(conv_module.double(), layout, x.double(), grad.double())
+    conv_module.float()
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        gapped, gapped_grads = _run_gapped(conv, layout, x, grad)
-        out, grads = _run_kernel(conv, layout, x, grad)
+        gapped, gapped_grads = _run_gapped(conv_module, layout, x, grad)
+        out, grads = _run_kernel(conv_module, layout, x, grad)
     assert out.dtype == torch.bfloat16
     assert grads[1].dtype == grads[2].dtype == torch.float32
     pairs = [(out, gapped, expected)] + list(zip(grads, gapped_grads, expected_grads, strict=True))
@@ -85,18 +85,18 @@ def test_bf16_autocast_error_at_most_that_of_the_gapped_convolution(num_channels
 @pytest.mark.unit
 def test_compiles_without_graph_breaks_for_new_frame_counts():
     """Check that with fullgraph and dynamic shapes a second frame count runs the same graph and matches eager."""
-    conv, layout, x, grad = _make_case(48, 9, [4, 4], has_bias=True)
+    conv_module, layout, x, grad = _make_case(48, 9, [4, 4], has_bias=True)
     torch._dynamo.reset()
     counter = CompileCounterWithBackend("inductor")
     compiled = torch.compile(_calc_squared_conv_sum, backend=counter, fullgraph=True, dynamic=True)
-    for case in ((conv, layout, x), _make_case(48, 9, [4, 4], has_bias=True, lengths=[50, 3, 1, 120])[:3]):
-        conv, layout, x = case
+    for case in ((conv_module, layout, x), _make_case(48, 9, [4, 4], has_bias=True, lengths=[50, 3, 1, 120])[:3]):
+        conv_module, layout, x = case
         x = x.detach().requires_grad_()
-        out = compiled(x, conv.weight, conv.bias, layout.token_slots)
-        grads = torch.autograd.grad(out, (x, conv.weight, conv.bias))
+        out = compiled(x, conv_module.weight, conv_module.bias, layout.token_slots)
+        grads = torch.autograd.grad(out, (x, conv_module.weight, conv_module.bias))
         x_eager = x.detach().requires_grad_()
-        out_eager = _calc_squared_conv_sum(x_eager, conv.weight, conv.bias, layout.token_slots)
-        eager_grads = torch.autograd.grad(out_eager, (x_eager, conv.weight, conv.bias))
+        out_eager = _calc_squared_conv_sum(x_eager, conv_module.weight, conv_module.bias, layout.token_slots)
+        eager_grads = torch.autograd.grad(out_eager, (x_eager, conv_module.weight, conv_module.bias))
         torch.testing.assert_close(out, out_eager)
         for actual, expected in zip(grads, eager_grads, strict=True):
             torch.testing.assert_close(actual, expected)
@@ -143,13 +143,13 @@ def test_rejects_inconsistent_arguments(x_shape, weight_shape, bias_shape, num_s
 def test_non_contiguous_input_and_bias_give_the_contiguous_result():
     """Check that a strided input and a strided bias (views whose rows or elements are not adjacent) give the result
     of their contiguous copies: the kernels index contiguous rows and read the bias with stride 1."""
-    conv, layout, x, _ = _make_case(48, 9, [4, 4], has_bias=True)
-    weight, bias = conv.weight.detach(), conv.bias.detach()
+    conv_module, layout, x, _ = _make_case(48, 9, [4, 4], has_bias=True)
+    weight, bias = conv_module.weight.detach(), conv_module.bias.detach()
     strided_x = x.t().contiguous().t()
     strided_bias = torch.stack([bias, torch.zeros_like(bias)], dim=1)[:, 0]
     assert not strided_x.is_contiguous() and not strided_bias.is_contiguous()
-    expected = run_packed_depthwise_conv1d(x, weight, bias, layout.token_slots, conv.left_padding)
-    actual = run_packed_depthwise_conv1d(strided_x, weight, strided_bias, layout.token_slots, conv.left_padding)
+    expected = run_packed_depthwise_conv1d(x, weight, bias, layout.token_slots, conv_module.left_padding)
+    actual = run_packed_depthwise_conv1d(strided_x, weight, strided_bias, layout.token_slots, conv_module.left_padding)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
@@ -162,7 +162,7 @@ def _make_case(num_channels, kernel_size, context, has_bias, lengths=LENGTHS, ga
     utterance, ``kernel_size - 1`` by default, and slots aligned to ``alignment``), the features and an output
     gradient."""
     torch.manual_seed(0)
-    conv = CausalConv1D(
+    conv_module = CausalConv1D(
         num_channels, num_channels, kernel_size, padding=context, groups=num_channels, bias=has_bias
     ).cuda()
     lengths = torch.tensor(lengths, device="cuda")
@@ -170,23 +170,25 @@ def _make_case(num_channels, kernel_size, context, has_bias, lengths=LENGTHS, ga
     packed = pack_encoder_output(features, lengths)
     layout = packed_slot_layout(packed, alignment=alignment, gap=kernel_size - 1 if gap is None else gap)
     grad = torch.randn_like(packed.data)
-    return conv, layout, packed.data, grad
+    return conv_module, layout, packed.data, grad
 
 
-def _run_gapped(conv, layout, x, grad):
+def _run_gapped(conv_module, layout, x, grad):
     x = x.detach().requires_grad_()
-    out = layout.gather(conv(layout.scatter(x).transpose(0, 1).unsqueeze(0)).squeeze(0).transpose(0, 1))
-    return out, _calc_grads(out, x, conv, grad)
+    out = layout.gather(conv_module(layout.scatter(x).transpose(0, 1).unsqueeze(0)).squeeze(0).transpose(0, 1))
+    return out, _calc_grads(out, x, conv_module, grad)
 
 
-def _run_kernel(conv, layout, x, grad):
+def _run_kernel(conv_module, layout, x, grad):
     x = x.detach().requires_grad_()
-    out = run_packed_depthwise_conv1d(x, conv.weight, conv.bias, layout.token_slots, conv.left_padding)
-    return out, _calc_grads(out, x, conv, grad)
+    out = run_packed_depthwise_conv1d(
+        x, conv_module.weight, conv_module.bias, layout.token_slots, conv_module.left_padding
+    )
+    return out, _calc_grads(out, x, conv_module, grad)
 
 
-def _calc_grads(out, x, conv, grad):
-    inputs = [x, conv.weight] + ([conv.bias] if conv.bias is not None else [])
+def _calc_grads(out, x, conv_module, grad):
+    inputs = [x, conv_module.weight] + ([conv_module.bias] if conv_module.bias is not None else [])
     return [g.detach() for g in torch.autograd.grad(out, inputs, grad.to(out.dtype))]
 
 

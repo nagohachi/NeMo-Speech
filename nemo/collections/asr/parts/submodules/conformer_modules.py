@@ -550,8 +550,14 @@ class ConformerConvolution(nn.Module):
             x = x + anchor
         elif _should_run_packed_depthwise_kernel(self.depthwise_conv, x):
             # the same convolution on the frame rows: a tap that leaves its utterance reads zero
-            conv = self.depthwise_conv
-            x = run_packed_depthwise_conv1d(x, conv.weight, conv.bias, layout.token_slots, conv.left_padding)
+            depthwise_conv_module = self.depthwise_conv
+            x = run_packed_depthwise_conv1d(
+                x,
+                depthwise_conv_module.weight,
+                depthwise_conv_module.bias,
+                layout.token_slots,
+                depthwise_conv_module.left_padding,
+            )
         else:
             # one channel-first sequence over the gapped slots; the empty slots are the zero padding between utterances
             slots = layout.scatter(x).transpose(0, 1).unsqueeze(0)
@@ -647,8 +653,9 @@ class ConformerFeedForward(nn.Module):
                 nn.init.uniform_(self.linear2.bias, -ffn2_max, ffn2_max)
 
 
-def _should_run_packed_depthwise_kernel(conv: nn.Module, x: torch.Tensor) -> bool:
-    """Check whether ``ConformerConvolution.forward_packed`` runs ``conv`` with the Triton kernel of packed rows.
+def _should_run_packed_depthwise_kernel(conv_module: nn.Module, x: torch.Tensor) -> bool:
+    """Check whether ``ConformerConvolution.forward_packed`` runs ``conv_module`` with the Triton kernel of packed
+    rows.
 
     The kernel covers the depthwise convolution the module builds (``CausalConv1D``, stride 1, no dilation,
     zero padding) on CUDA when Triton is installed; other cases take the gapped-slot form.
@@ -656,11 +663,11 @@ def _should_run_packed_depthwise_kernel(conv: nn.Module, x: torch.Tensor) -> boo
     return (
         TRITON_AVAILABLE
         and x.is_cuda
-        and isinstance(conv, CausalConv1D)
-        and conv.groups == conv.in_channels == conv.out_channels
-        and conv.stride == (1,)
-        and conv.dilation == (1,)
-        and conv.padding == (0,)
-        and conv.padding_mode == 'zeros'
-        and conv.left_padding + conv.right_padding == conv.kernel_size[0] - 1
+        and isinstance(conv_module, CausalConv1D)
+        and conv_module.groups == conv_module.in_channels == conv_module.out_channels
+        and conv_module.stride == (1,)
+        and conv_module.dilation == (1,)
+        and conv_module.padding == (0,)
+        and conv_module.padding_mode == 'zeros'
+        and conv_module.left_padding + conv_module.right_padding == conv_module.kernel_size[0] - 1
     )
