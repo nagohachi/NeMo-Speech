@@ -450,9 +450,9 @@ class _FusedSubsampling(torch.autograd.Function):
         relu_out_valid_mask,
     ):
         out_time, out_freq, relu_out_freq = dims
-        slot_mask = relu_out_valid_mask is not None
+        use_slot_mask = relu_out_valid_mask is not None
         # any int tensor stands in for the pointer the kernels do not read without SLOT_MASK
-        relu_out_valid_mask = relu_out_valid_mask if slot_mask else mel_lengths
+        relu_out_valid_mask = relu_out_valid_mask if use_slot_mask else mel_lengths
         batch_size, _, _, mel_freq = mel.shape
         channels = conv_weight.shape[0]
         mel = mel.contiguous().to(dtype)
@@ -493,7 +493,7 @@ class _FusedSubsampling(torch.autograd.Function):
                 output.stride(0),
                 output.stride(1),
                 output.stride(2),
-                SLOT_MASK=slot_mask,
+                SLOT_MASK=use_slot_mask,
             )
         # Cloned because callers own the lengths and edit them in place; backward needs the originals.
         ctx.save_for_backward(
@@ -507,7 +507,7 @@ class _FusedSubsampling(torch.autograd.Function):
             out_lengths.clone(),
             relu_out_valid_mask,
         )
-        ctx.slot_mask = slot_mask
+        ctx.use_slot_mask = use_slot_mask
         ctx.shapes = (batch_size, channels, mel_freq, relu_out_freq, out_time, out_freq, pad_start)
         ctx.param_dtypes = (conv_weight.dtype, conv_bias.dtype, depth_weight.dtype, depth_bias.dtype)
         return output
@@ -566,7 +566,7 @@ class _FusedSubsampling(torch.autograd.Function):
             grad_output.stride(0),
             grad_output.stride(1),
             grad_output.stride(2),
-            SLOT_MASK=ctx.slot_mask,
+            SLOT_MASK=ctx.use_slot_mask,
         )
         # Undo `_build_bin_taps`: each bin accumulated into the columns it read.
         grad_depth_weight = (_as_window(acc_bin0)[..., :KERNEL] + _as_window(acc_bin1)[..., STRIDE:]).reshape(

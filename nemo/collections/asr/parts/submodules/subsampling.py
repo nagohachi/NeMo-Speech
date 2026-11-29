@@ -863,9 +863,7 @@ class ConvSubsampling(torch.nn.Module):
             current_lengths, host_current_lengths, current_offsets = _advance_packed_stage(
                 first_depthwise, current_lengths, host_current_lengths, current_offsets
             )
-            batch, height, width, channels = x.shape
-            x = nn.functional.linear(x.view(-1, channels), first_pointwise.weight.flatten(1), first_pointwise.bias)
-            x = x.view(batch, height, width, -1)
+            x = _run_pointwise_conv_channels_last(x, first_pointwise)
             layers = list(self.conv)[5:]
         for i in range(0, len(layers), 3):
             depthwise, pointwise, _ = layers[i : i + 3]
@@ -890,9 +888,7 @@ class ConvSubsampling(torch.nn.Module):
                 whole_row_in_lengths,
                 whole_row_out_lengths,
             )
-            batch, height, width, channels = x.shape
-            x = nn.functional.linear(x.view(-1, channels), pointwise.weight.flatten(1), pointwise.bias)
-            x = x.view(batch, height, width, -1)
+            x = _run_pointwise_conv_channels_last(x, pointwise)
         x = torch.relu(x)  # the activation of the last stage, which no depthwise convolution reads
 
         out_slots = _make_output_slots(current_lengths, host_current_lengths, current_offsets)
@@ -1331,6 +1327,12 @@ def _run_single_channel_conv_channels_last(x, conv):
     patches = nn.functional.unfold(x, conv.kernel_size, padding=conv.padding, stride=conv.stride)
     out = nn.functional.linear(patches[0].t(), conv.weight.flatten(1), conv.bias)
     return out.view(1, out_h, out_w, -1)
+
+
+def _run_pointwise_conv_channels_last(x, conv):
+    """Run the pointwise ``conv`` (kernel size 1) over channels-last ``x`` of shape (B, H, W, C) as one matmul."""
+    batch, height, width, channels = x.shape
+    return nn.functional.linear(x.view(-1, channels), conv.weight.flatten(1), conv.bias).view(batch, height, width, -1)
 
 
 @functools.cache
