@@ -157,6 +157,29 @@ def test_change_vocabulary_rebuilds_the_ctc_head(asr_model_ctc):
 
 
 @pytest.mark.unit
+def test_change_vocabulary_checks_the_aux_ctc_config_again(asr_model_ctc):
+    """Check that change_vocabulary builds the CTC head from the aux_ctc config only after checking it again, so a
+    config changed after construction cannot bypass the check."""
+    tokenizer_cfg = asr_model_ctc.cfg.tokenizer.copy()
+    with open_dict(tokenizer_cfg):
+        del tokenizer_cfg.langs["de"]
+    with open_dict(asr_model_ctc.cfg):
+        asr_model_ctc.cfg.aux_ctc.ctc_reduction = "median"
+    with pytest.raises(ValueError, match="ctc_reduction"):
+        asr_model_ctc.change_vocabulary(new_tokenizer_dir=tokenizer_cfg, new_tokenizer_type="agg")
+
+
+@pytest.mark.unit
+def test_model_without_aux_ctc_has_no_ctc_head(asr_model):
+    """Check that without aux_ctc the model builds no CTC head or loss and its state dict gains no key, so that
+    released checkpoints load and train as before."""
+    assert "aux_ctc" not in asr_model.cfg
+    assert asr_model.ctc_loss_weight == 0.0
+    assert not hasattr(asr_model, "ctc_decoder") and not hasattr(asr_model, "ctc_loss")
+    assert not any(key.startswith("ctc_") for key in asr_model.state_dict())
+
+
+@pytest.mark.unit
 def test_aux_ctc_refuses_keys_it_does_not_read(asr_model):
     cfg = asr_model.cfg.copy()
     with open_dict(cfg):

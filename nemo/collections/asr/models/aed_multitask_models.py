@@ -236,7 +236,7 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
         _check_aux_ctc_config(aux_ctc_config)
         self.ctc_loss_weight = float(aux_ctc_config.get("ctc_loss_weight", 0.0))
         if self.ctc_loss_weight > 0:
-            self._setup_aux_ctc(vocab_size)
+            self._setup_aux_ctc(vocab_size, aux_ctc_config)
 
         if hasattr(self.cfg, 'spec_augment') and self.cfg.spec_augment is not None:
             self.spec_augmentation = EncDecMultiTaskModel.from_config_dict(self.cfg.spec_augment)
@@ -439,8 +439,10 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
         self.loss = EncDecMultiTaskModel.from_config_dict(self.cfg.loss)
 
         if self.ctc_loss_weight > 0:
-            # the CTC head and its blank follow the new vocabulary
-            self._setup_aux_ctc(vocab_size)
+            # the CTC head and its blank follow the new vocabulary, from the aux_ctc config checked again
+            aux_ctc_config = self.cfg.get("aux_ctc") or {}
+            _check_aux_ctc_config(aux_ctc_config)
+            self._setup_aux_ctc(vocab_size, aux_ctc_config)
 
         # Update config
         with open_dict(self.cfg):
@@ -448,8 +450,9 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
 
         logging.info(f"Changed decoder to output to {vocabulary} vocabulary.")
 
-    def _setup_aux_ctc(self, vocab_size: int):
-        """Build the CTC head and loss of ``aux_ctc`` for ``vocab_size`` tokens (the blank is one more class).
+    def _setup_aux_ctc(self, vocab_size: int, aux_ctc_config):
+        """Build the CTC head and loss of ``aux_ctc_config``, checked by ``_check_aux_ctc_config``, for
+        ``vocab_size`` tokens (the blank is one more class).
 
         ``ctc_reduction`` defaults to ``mean_volume``, the summed CTC losses divided by the number of target tokens,
         a per-token loss like the attention cross-entropy, so that ``ctc_loss_weight`` weighs two comparable terms.
@@ -459,8 +462,8 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
         self.ctc_decoder = ConvASRDecoder(feat_in=self.cfg.model_defaults.asr_enc_hidden, num_classes=vocab_size)
         self.ctc_loss = CTCLoss(
             num_classes=vocab_size,
-            zero_infinity=self.cfg.aux_ctc.get("zero_infinity", False),
-            reduction=self.cfg.aux_ctc.get("ctc_reduction", "mean_volume"),
+            zero_infinity=aux_ctc_config.get("zero_infinity", False),
+            reduction=aux_ctc_config.get("ctc_reduction", "mean_volume"),
         )
 
     def change_prompt(
