@@ -849,7 +849,7 @@ class ConvSubsampling(torch.nn.Module):
             num_stage_slots = calculate_conv_output_size(
                 total_slots, conv0.kernel_size[0], conv0.stride[0], _layer_padding(conv0)
             )
-            stage_valid_mask = _make_valid_slot_mask(num_stage_slots, current_offsets, current_lengths).to(x.dtype)
+            stage_valid_mask = _make_valid_slot_mask(num_stage_slots, current_offsets, current_lengths)
             x, _ = fused_conv_relu_dw(
                 x,
                 conv0.weight,
