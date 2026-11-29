@@ -1237,8 +1237,8 @@ def _reads_neighbouring_frames(layer):
     """Check whether a layer's output frame reads other input frames: a time kernel above one or time padding."""
     if not isinstance(layer, (nn.Conv1d, nn.Conv2d, nn.MaxPool2d)):
         return False  # activations
-    kernel = (_time_axis(layer.kernel_size) - 1) * _time_axis(layer.dilation) + 1
-    return kernel > 1 or any(_layer_padding(layer))
+    dilated_time_kernel_size = (_time_axis(layer.kernel_size) - 1) * _time_axis(layer.dilation) + 1
+    return dilated_time_kernel_size > 1 or any(_layer_padding(layer))
 
 
 def _is_depthwise(layer):

@@ -561,7 +561,7 @@ class TestPackedConvSubsampling:
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
-        "layer, reads",
+        "layer, expected_reads_neighbours",
         [
             (torch.nn.Conv2d(2, 2, kernel_size=3, stride=2, padding=1), True),
             (torch.nn.Conv2d(2, 2, kernel_size=3, stride=2, padding=1, groups=2), True),
@@ -572,9 +572,9 @@ class TestPackedConvSubsampling:
             (torch.nn.ReLU(), False),
         ],
     )
-    def test_reads_neighbouring_frames_detects_time_kernel_and_padding(self, layer, reads):
+    def test_reads_neighbouring_frames_detects_time_kernel_and_padding(self, layer, expected_reads_neighbours):
         """Check that a layer reads neighbouring frames when its time kernel is above one or it pads in time."""
-        assert subsampling_module._reads_neighbouring_frames(layer) is reads
+        assert subsampling_module._reads_neighbouring_frames(layer) is expected_reads_neighbours
 
     @pytest.mark.unit
     def test_rejects_unsupported_stacks(self):
