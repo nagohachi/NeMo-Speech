@@ -14,6 +14,7 @@
 # limitations under the License.
 import os
 import tempfile
+from unittest import mock
 
 import onnx
 import pytest
@@ -658,24 +659,24 @@ class TestPackedConvSubsamplingChannelsLast:
     @pytest.mark.unit
     @pytest.mark.parametrize("input_grad", [False, True], ids=["fused_first_stage", "unfolded_first_stage"])
     def test_matches_the_generic_path_in_float32(self, monkeypatch, input_grad):
-        # float32 in both paths: no TF32 in cuDNN's convolutions of the generic path or in the matmuls
+        """Check that the channels-last path matches the generic path in float32 (no TF32 in either path's
+        convolutions or matmuls). The fused first stage multiplies float32 with tl.dot, which rounds the operands to
+        TF32 (10-bit mantissa) as in the padded forward, so it gets a looser tolerance than the unfolded first stage,
+        which computes in float32."""
         monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
         monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
         module, features, lengths = _make_cuda_packed_case()
-        calls = []
-        original_forward_channels_last = subsampling_module.ConvSubsampling._forward_packed_group_channels_last
-        monkeypatch.setattr(
+        with mock.patch.object(
             subsampling_module.ConvSubsampling,
             "_forward_packed_group_channels_last",
-            lambda *args, **kwargs: calls.append(1) or original_forward_channels_last(*args, **kwargs),
-        )
-        (out, grads), (reference, reference_grads) = (
-            _run_packed_subsampling(module, features.requires_grad_(input_grad), lengths, channels_last=path)
-            for path in (True, False)
-        )
-        assert calls, "the channels-last path did not run"
-        # the fused first stage multiplies float32 with tl.dot, which rounds the operands to TF32 (10-bit mantissa),
-        # as in the padded forward; the unfolded first stage computes in float32
+            autospec=True,
+            side_effect=subsampling_module.ConvSubsampling._forward_packed_group_channels_last,
+        ) as forward_channels_last:
+            (out, grads), (reference, reference_grads) = (
+                _run_packed_subsampling(module, features.requires_grad_(input_grad), lengths, channels_last=path)
+                for path in (True, False)
+            )
+        assert forward_channels_last.call_count, "the channels-last path did not run"
         tolerance, floor = (1e-5, 1e-6) if input_grad else (1e-3, 1e-3)
         torch.testing.assert_close(out, reference, rtol=tolerance, atol=tolerance * float(reference.abs().max()))
         scale = max(float(g.abs().max()) for g in reference_grads.values())
@@ -685,6 +686,8 @@ class TestPackedConvSubsamplingChannelsLast:
     @pytest.mark.unit
     @pytest.mark.parametrize("input_grad", [False, True], ids=["fused_first_stage", "unfolded_first_stage"])
     def test_bfloat16_is_as_close_to_float32_as_the_generic_path(self, monkeypatch, input_grad):
+        """Check that under bfloat16 autocast the channels-last path is about as close to the float32 result as the
+        generic path under the same autocast."""
         monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
         monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
         module, features, lengths = _make_cuda_packed_case()

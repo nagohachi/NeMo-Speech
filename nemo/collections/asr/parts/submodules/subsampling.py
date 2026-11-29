@@ -870,7 +870,8 @@ class ConvSubsampling(torch.nn.Module):
         for i in range(0, len(layers), 3):
             depthwise, pointwise, _ = layers[i : i + 3]
             # the ReLU of the previous stage and the mask of this depthwise input, one pass over the largest tensors
-            x = _compile_relu_mask()(x, _make_packed_stage_mask_channels_last(x, current_offsets, current_lengths))
+            mask = _make_valid_slot_mask(x.shape[1], current_offsets, current_lengths).to(x.dtype).view(1, -1, 1, 1)
+            x = _compile_relu_mask()(x, mask)
             whole_row_in_lengths = torch.full((1,), x.shape[1], dtype=torch.int64, device=x.device)
             current_lengths, host_current_lengths, current_offsets = _advance_packed_stage(
                 depthwise, current_lengths, host_current_lengths, current_offsets
@@ -1365,11 +1366,6 @@ def _advance_packed_stage(layer, lengths, host_lengths, slot_offsets):
         for value in (lengths, host_lengths)
     )
     return lengths, host_lengths, torch.div(slot_offsets, layer.stride[0], rounding_mode='floor')
-
-
-def _make_packed_stage_mask_channels_last(x, slot_offsets, lengths):
-    """Make the mask of a channels-last (1, S, F, C) stage: one inside the utterances' valid frames, zero elsewhere."""
-    return _make_valid_slot_mask(x.shape[1], slot_offsets, lengths).to(x.dtype).view(1, -1, 1, 1)
 
 
 def _make_valid_slot_mask(num_slots: int, slot_offsets: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
