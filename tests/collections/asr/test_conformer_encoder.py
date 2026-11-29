@@ -656,6 +656,26 @@ class TestPackedConformerConvolution:
         assert runs_kernel(depthwise, cuda_x, use_triton=True)
 
     @pytest.mark.unit
+    def test_use_triton_without_triton_raises_on_the_packed_forward(self, monkeypatch):
+        """Check that use_triton=True without Triton raises ModuleNotFoundError with the installation message on the
+        packed forward that would launch the kernel, while the default use_triton=None takes the gapped form. The
+        kernel check sees a CUDA stand-in, so the test runs without a GPU."""
+        monkeypatch.setattr(conformer_modules_module, "TRITON_AVAILABLE", False)
+        check = conformer_modules_module._should_run_packed_depthwise_kernel
+        monkeypatch.setattr(
+            conformer_modules_module,
+            "_should_run_packed_depthwise_kernel",
+            lambda conv_module, x, **kwargs: check(conv_module, SimpleNamespace(is_cuda=True), **kwargs),
+        )
+        module = ConformerConvolution(d_model=6, kernel_size=5).eval()
+        packed = pack_encoder_output(torch.randn(2, 7, 6), torch.tensor([7, 3]))
+        layout = packed_slot_layout(packed, gap=4)
+        assert module.forward_packed(packed.data, layout).shape == (10, 6)
+        module.use_triton = True
+        with pytest.raises(ModuleNotFoundError, match="Triton is not installed"):
+            module.forward_packed(packed.data, layout)
+
+    @pytest.mark.unit
     @pytest.mark.parametrize("use_triton", [None, False, True])
     def test_encoder_use_triton_reaches_the_packed_conv_modules(self, use_triton):
         """Check that the encoder's use_triton, the switch of its subsampling kernels, also switches the packed row
