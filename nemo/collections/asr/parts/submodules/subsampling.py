@@ -25,7 +25,6 @@ from torch.nn import LayerNorm
 from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
     PackedSlotLayout,
-    compile_without_ddp_optimizer,
     lengths_to_cu_seqlens,
     packed_slot_layout,
 )
@@ -805,21 +804,11 @@ class ConvSubsampling(torch.nn.Module):
                 x = x * self._packed_stage_mask(x, current_offsets, current_lengths)
             x = layer(x)
             if hasattr(layer, 'stride') and layer.stride != (1, 1):
-                current_lengths, host_current_lengths = (
-                    calculate_conv_output_size(value, layer.kernel_size[0], layer.stride[0], _layer_padding(layer)).to(
-                        torch.int64
-                    )
-                    for value in (current_lengths, host_current_lengths)
+                current_lengths, host_current_lengths, current_offsets = _advance_packed_stage(
+                    layer, current_lengths, host_current_lengths, current_offsets
                 )
-                current_offsets = torch.div(current_offsets, layer.stride[0], rounding_mode='floor')
 
-        total_out = int(host_current_lengths.sum())
-        out_sequence_ids = torch.repeat_interleave(
-            torch.arange(current_lengths.numel(), device=x.device), current_lengths, output_size=total_out
-        )
-        out_starts = torch.cumsum(current_lengths, dim=0) - current_lengths
-        out_positions = torch.arange(total_out, device=x.device) - out_starts[out_sequence_ids]
-        out_slots = current_offsets[out_sequence_ids] + out_positions
+        out_slots = _make_output_slots(current_lengths, host_current_lengths, current_offsets)
         # the padded forward flattens channels before frequency bins
         x = x.squeeze(0).permute(1, 0, 2).reshape(x.shape[2], -1).index_select(0, out_slots)
         return self.out(x), current_lengths, host_current_lengths
@@ -905,15 +894,9 @@ class ConvSubsampling(torch.nn.Module):
             x = x.view(batch, height, width, -1)
         x = torch.relu(x)  # the activation of the last stage, which no depthwise convolution reads
 
-        total_out = int(host_current_lengths.sum())
-        out_sequence_ids = torch.repeat_interleave(
-            torch.arange(current_lengths.numel(), device=x.device), current_lengths, output_size=total_out
-        )
-        out_starts = torch.cumsum(current_lengths, dim=0) - current_lengths
-        out_positions = torch.arange(total_out, device=x.device) - out_starts[out_sequence_ids]
-        out_slots = current_offsets[out_sequence_ids] + out_positions
+        out_slots = _make_output_slots(current_lengths, host_current_lengths, current_offsets)
         # the valid frames, flattened channels before frequency bins as in the padded forward
-        x = x[0].index_select(0, out_slots).transpose(1, 2).reshape(total_out, -1)
+        x = x[0].index_select(0, out_slots).transpose(1, 2).reshape(out_slots.numel(), -1)
         return self.out(x), current_lengths, host_current_lengths
 
     @staticmethod
@@ -1356,9 +1339,23 @@ def _compile_relu_mask():
     def apply_relu_mask(x, mask):
         return torch.relu(x) * mask
 
-    # inside DistributedDataParallel as the packed layers are (see compile_forward_packed); one kernel has nothing
-    # for the DDP optimizer to split
-    return compile_without_ddp_optimizer(apply_relu_mask)
+    # a graph without parameters: Dynamo's DDP optimizer, which splits graphs at gradient-bucket boundaries, has
+    # nothing to split in it, so it needs none of the patch of compile_without_ddp_optimizer
+    return torch.compile(apply_relu_mask, dynamic=True)
+
+
+def _make_output_slots(lengths: torch.Tensor, host_lengths: torch.Tensor, slot_offsets: torch.Tensor) -> torch.Tensor:
+    """Return the slots of the valid output frames of all utterances, in order, after the last stage.
+
+    ``host_lengths`` is the CPU copy of ``lengths``, which gives the frame total without a device read.
+    """
+    total_out = int(host_lengths.sum())
+    out_sequence_ids = torch.repeat_interleave(
+        torch.arange(lengths.numel(), device=lengths.device), lengths, output_size=total_out
+    )
+    out_starts = torch.cumsum(lengths, dim=0) - lengths
+    out_positions = torch.arange(total_out, device=lengths.device) - out_starts[out_sequence_ids]
+    return slot_offsets[out_sequence_ids] + out_positions
 
 
 def _advance_packed_stage(layer, lengths, host_lengths, slot_offsets):
