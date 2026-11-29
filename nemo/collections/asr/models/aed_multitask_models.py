@@ -723,7 +723,7 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
         """
         if 'shuffle' not in val_data_config:
             val_data_config['shuffle'] = False
-        _refuse_sequence_packing(val_data_config, "validation_ds")
+        _refuse_packed_training_options(val_data_config, "validation_ds")
 
         # preserve config
         self._update_dataset_config(dataset_name='validation', config=val_data_config)
@@ -740,7 +740,7 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
         """
         if 'shuffle' not in test_data_config:
             test_data_config['shuffle'] = False
-        _refuse_sequence_packing(test_data_config, "test_ds")
+        _refuse_packed_training_options(test_data_config, "test_ds")
 
         # preserve config
         self._update_dataset_config(dataset_name='test', config=test_data_config)
@@ -1753,9 +1753,8 @@ def _check_packed_training_modules(
         )
 
 
-def _refuse_sequence_packing(config, name: str):
-    """Raise if an evaluation dataset config asks for sequence packing or int16 audio, which only ``training_step``
-    handles."""
+def _refuse_packed_training_options(config, name: str):
+    """Raise if an evaluation dataset config sets an option that only the packed training step supports."""
     for key in ("pack_sequences", "int16_audio"):
         if config.get(key, False):
             raise ValueError(
