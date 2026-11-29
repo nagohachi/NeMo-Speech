@@ -175,6 +175,24 @@ def test_packed_batch_raises_when_no_audio_loads(tmp_path, asr_model, cuts):
 
 
 @pytest.mark.unit
+def test_packed_batch_raises_for_a_prompted_transcript_of_one_token(asr_model, cuts):
+    """Check that a cut whose prompted transcript has one token, which leaves teacher forcing no input and target
+    pair, raises instead of entering the packed batch with an empty sequence."""
+    _, packed_ds = _make_datasets(asr_model)
+    for index, cut in enumerate(cuts):
+        formatted = apply_prompt_format_fn(cut, packed_ds.prompt)
+        cut.input_ids, cut.context_ids, cut.answer_ids = (
+            formatted["input_ids"],
+            formatted["context_ids"],
+            formatted["answer_ids"],
+        )
+        if index == 1:
+            cut.input_ids, cut.context_ids, cut.answer_ids = cut.input_ids[:1], cut.context_ids[:1], cut.answer_ids[:0]
+    with pytest.raises(ValueError, match="at least two tokens"):
+        packed_ds[cuts]
+
+
+@pytest.mark.unit
 def test_aux_ctc_packed_matches_padded(deterministic_rng, asr_model_ctc, cuts):
     asr_model_ctc.eval()
     padded_ds, packed_ds = _make_datasets(asr_model_ctc)
