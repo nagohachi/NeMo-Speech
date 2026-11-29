@@ -756,7 +756,11 @@ class TestPackedConformerEncoder:
             clear_packed_compile_caches()
 
     @pytest.mark.unit
-    @pytest.mark.timeout(1200)  # two spawned processes that compile the layers in two precisions
+    @pytest.mark.gpu
+    # two spawned processes that compile the layers in two precisions take minutes: run with the GPU tests,
+    # not in every CPU job (the processes themselves use gloo on the CPU)
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="slow multi-process test, run in the GPU jobs")
+    @pytest.mark.timeout(1200)
     def test_compiled_layers_train_under_distributed_data_parallel(self, tmp_path):
         """Check compile_packed_layers inside DistributedDataParallel on 2 ranks (gloo): the averaged gradients of the
         eager layers in float32, and with a bfloat16-compressed all-reduce, see ``_run_compiled_layers_under_ddp``."""
