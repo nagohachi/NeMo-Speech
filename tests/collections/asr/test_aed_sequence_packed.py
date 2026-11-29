@@ -154,6 +154,26 @@ def test_packed_batch_cuts_drop_token_ids(asr_model, cuts):
 
 
 @pytest.mark.unit
+def test_packed_batch_cuts_drop_mask_only_with_the_token_ids(asr_model, cuts):
+    """Check that the packed batch drops ``mask`` from a pretokenized cut, where prompt formatting set it as the
+    loss mask, and keeps a ``mask`` custom field of a cut without token ids, which has another use."""
+    prompt = CanaryPromptFormatter(asr_model.tokenizer)
+    pretokenized, plain = cuts[0], cuts[1]
+    formatted = apply_prompt_format_fn(pretokenized, prompt)
+    pretokenized.input_ids = formatted["input_ids"]
+    pretokenized.context_ids = formatted["context_ids"]
+    pretokenized.answer_ids = formatted["answer_ids"]
+    pretokenized.mask = formatted["mask"]
+    plain.mask = "speaker-mask.npy"
+    packed_batch = PromptedAudioToTextLhotseDataset(tokenizer=asr_model.tokenizer, prompt=prompt, pack_sequences=True)[
+        CutSet([pretokenized, plain])
+    ]
+    batch_pretokenized, batch_plain = packed_batch.cuts
+    assert not any(hasattr(batch_pretokenized, key) for key in ("input_ids", "context_ids", "answer_ids", "mask"))
+    assert batch_plain.mask == "speaker-mask.npy"
+
+
+@pytest.mark.unit
 def test_packed_batch_drops_an_unreadable_cut_with_its_tokens(tmp_path, asr_model, cuts):
     """Check that with fault-tolerant audio loading a cut whose audio is missing leaves the packed batch together
     with its tokens, and the other cuts keep their audio and tokens in order."""

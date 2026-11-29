@@ -354,6 +354,8 @@ def _pin_tensor_fields(batch):
 
 
 _TOKEN_ID_FIELDS = ("input_ids", "context_ids", "answer_ids", "mask")
+# the fields that mark a cut as pretokenized by NeMo's prompt formatting, which then owns its ``mask`` too
+_PRETOKENIZED_FIELDS = ("input_ids", "context_ids", "answer_ids")
 
 
 def _drop_token_ids(cuts: CutSet) -> CutSet:
@@ -362,12 +364,15 @@ def _drop_token_ids(cuts: CutSet) -> CutSet:
     A batch leaves the dataloader worker by pickling, and every tensor in it crosses the process boundary on a
     file descriptor of its own: three per cut would exhaust the default limit of 1024 descriptors on batches of
     a few hundred cuts. ``cuts`` are copies (see ``_drop_in_memory_data``), so the cuts of the sampler keep theirs.
-    The fields are those that NeMo's prompt formatting attaches to a cut (``_TOKEN_ID_FIELDS``); ``mask`` among them
-    is its loss mask, so a custom field of that name with another use is dropped from the packed batch's cuts too.
+    The fields are those that NeMo's prompt formatting attaches to a cut (``_TOKEN_ID_FIELDS``). ``mask`` among them
+    is its loss mask, so it is dropped only from cuts that carry the token ids too: a ``mask`` custom field of a cut
+    that is not pretokenized has another use and stays.
     """
     for cut in cuts:
-        custom_fields = getattr(cut, "custom", None)
-        if custom_fields and any(key in custom_fields for key in _TOKEN_ID_FIELDS):
+        custom_fields = getattr(cut, "custom", None) or {}
+        if not any(key in custom_fields or key in cut.__dict__ for key in _PRETOKENIZED_FIELDS):
+            continue
+        if any(key in custom_fields for key in _TOKEN_ID_FIELDS):
             cut.custom = {k: v for k, v in custom_fields.items() if k not in _TOKEN_ID_FIELDS}
         for key in _TOKEN_ID_FIELDS:
             if key in cut.__dict__:
