@@ -1334,7 +1334,8 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
                 {"name": "transcript", "type": "dummy"},
                 {"name": "transcript_lens", "type": "dummy"},
                 {"name": "prompt", "type": "dummy"},
-                {"name": "prompt_lens", "type": "dummy"},
+                # a one-token prompt, which training_step reads with use_loss_mask_for_prompt
+                {"name": "prompt_lens", "type": NeuralType(("B",), LengthsType()), "seq_length": 1},
             ],
         }
 
