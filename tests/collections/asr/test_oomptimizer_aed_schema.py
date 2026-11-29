@@ -73,7 +73,13 @@ def test_aed_oomptimizer_batch_trains_with_and_without_the_prompt_loss_mask(asr_
     # training_batch metrics greedy-decode the random tokens of the batch, which takes long and is not under test
     asr_model.metric.eval = lambda **kwargs: {}
     generator = oomptimizer.ProfilingBatchGenerator(asr_model.oomptimizer_schema, start_batch_size=3, device="cpu")
+    torch.manual_seed(0)
     batch = generator(input_seq_length=16000, output_seq_length=12)
+    batch.prompted_transcript[0, 5] = asr_model.tokenizer.pad_id  # a pad label, which the comparison must handle
+    # without the mask the loss leaves out the labels equal to pad_id, which the length mask keeps: take the random
+    # tokens off pad_id so that both count the same tokens
+    pad_id = asr_model.tokenizer.pad_id
+    batch.prompted_transcript[batch.prompted_transcript == pad_id] = (pad_id + 1) % asr_model.tokenizer.vocab_size
     losses = []
     for use_loss_mask_for_prompt in (False, True):
         with open_dict(asr_model.cfg):
