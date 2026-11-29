@@ -15,11 +15,14 @@
 
 """The int16 reader of ``read_unpadded_audio_rows`` against the float32 samples that Lhotse reads."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import soundfile
 import torch
 from lhotse import AudioSource, CutSet, MonoCut, Recording
+from lhotse.audio.source import VideoInfo
 from lhotse.dataset import AudioSamples
 
 from nemo.collections.asr.modules.audio_preprocessing import INT16_AUDIO_SCALE
@@ -108,13 +111,21 @@ def test_int16_rows_refuse_a_stereo_file_that_its_recording_declares_mono(tmp_pa
 @pytest.mark.unit
 @pytest.mark.parametrize("fault_tolerant", [False, True])
 def test_int16_rows_refuse_cuts_they_cannot_read_exactly(tmp_path, fault_tolerant):
-    """Check that a stereo recording, a file inside a tar archive and cuts without a recording of their own raise,
-    also when the reader drops unreadable cuts."""
+    """Check that a stereo recording, a file inside a tar archive, audio transforms, a recording with video, a URL
+    source and cuts without a recording of their own raise, also when the reader drops unreadable cuts."""
     stereo_path = tmp_path / "stereo.wav"
     soundfile.write(stereo_path, np.zeros((8000, 2), dtype=np.int16), SAMPLING_RATE, subtype="PCM_16")
-    mono_cut = Recording.from_file(_write_audio(tmp_path / "talk.wav", num_samples=8000)).to_cut()
     tar_member = _make_recording(f"{tmp_path}/shard.tar/talk.wav", num_samples=8000).to_cut()
     stereo_recording = Recording.from_file(stereo_path)
+    mono_recording = Recording.from_file(_write_audio(tmp_path / "talk.wav", num_samples=8000))
+    mono_cut = mono_recording.to_cut()
+    video_source = AudioSource(
+        type="file",
+        channels=[0],
+        source=str(tmp_path / "talk.mp4"),
+        video=VideoInfo(fps=25, num_frames=13, height=8, width=8),
+    )
+    url_source = AudioSource(type="url", channels=[0], source="https://example.invalid/talk.wav")
     load_audio = AudioSamples(fault_tolerant=fault_tolerant)
     for cut, message in (
         (
@@ -123,6 +134,9 @@ def test_int16_rows_refuse_cuts_they_cannot_read_exactly(tmp_path, fault_toleran
         ),
         (stereo_recording.to_cut(), "a MultiCut without a recording of its own"),
         (tar_member, "a file inside a tar archive"),
+        (mono_recording.resample(8000).to_cut(), "audio transforms"),
+        (replace(mono_recording, id="video", sources=[video_source]).to_cut(), "a recording with video"),
+        (replace(mono_recording, id="url", sources=[url_source]).to_cut(), "an audio source of type 'url'"),
         (mono_cut.pad(duration=1.0), "a MixedCut without a recording of its own"),
     ):
         with pytest.raises(ValueError, match=message):

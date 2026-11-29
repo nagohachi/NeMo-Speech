@@ -107,6 +107,7 @@ def read_unpadded_audio_rows(cuts: CutSet, load_audio: AudioSamples, *, int16: b
 
 def _read_int16_rows(cuts: CutSet, executor, *, suppress_errors: bool):
     """Return the int16 waveforms of the cuts and the cuts that loaded (``suppress_errors`` drops the failures)."""
+    cuts = list(cuts)  # zipped with the loads below: a lazy CutSet would be consumed by the first pass
     map_fn = map if executor is None else executor.map
     rows, surviving = [], []
     for cut, samples in zip(cuts, map_fn(partial(_load_int16_audio, suppress_errors=suppress_errors), cuts)):
