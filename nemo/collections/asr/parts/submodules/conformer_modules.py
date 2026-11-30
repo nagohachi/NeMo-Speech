@@ -32,6 +32,10 @@ from nemo.collections.asr.parts.submodules.packed_attention import PackedAttenti
 from nemo.collections.asr.parts.utils.activations import Swish
 from nemo.collections.common.parts.utils import ModuleBlock, activation_registry, block_binds, build_module
 from nemo.core.classes.mixins import AccessMixin
+from nemo.core.utils.optional_libs import TRITON_AVAILABLE, TRITON_INSTALLATION_MESSAGE
+
+if TRITON_AVAILABLE:
+    from nemo.collections.asr.parts.triton.packed_depthwise_conv import run_packed_depthwise_conv1d
 
 __all__ = ['ConformerConvolution', 'ConformerFeedForward', 'ConformerLayer', 'build_self_attention']
 
@@ -381,6 +385,10 @@ class ConformerConvolution(nn.Module):
         norm_eps: epsilon of the normalization layer
     """
 
+    # the Triton kernel of ``forward_packed``'s depthwise convolution: None uses it whenever Triton is installed, False
+    # never; ``ConformerEncoder`` sets it from its ``use_triton``, the switch of its subsampling kernels
+    use_triton: bool | None = None
+
     def __init__(
         self,
         d_model,
@@ -544,6 +552,9 @@ class ConformerConvolution(nn.Module):
             for parameter in self.depthwise_conv.parameters():
                 anchor = anchor + parameter.sum().to(anchor.dtype) * 0.0
             x = x + anchor
+        elif _should_run_packed_depthwise_kernel(self.depthwise_conv, x, use_triton=self.use_triton):
+            # the same convolution on the frame rows: a tap that leaves its utterance reads zero
+            x = _run_packed_depthwise_kernel(self.depthwise_conv, x, layout.token_slots)
         else:
             # one channel-first sequence over the gapped slots; the empty slots are the zero padding between utterances
             slots = layout.scatter(x).transpose(0, 1).unsqueeze(0)
@@ -556,6 +567,11 @@ class ConformerConvolution(nn.Module):
             x = self.batch_norm(x)
         x = self.activation(x)
         return self._apply_pointwise(x, self.pointwise_conv2)
+
+    def supports_packed_depthwise_kernel(self) -> bool:
+        """Check whether ``forward_packed`` can run the depthwise convolution with the Triton kernel of packed rows
+        (on CUDA, in float32, bfloat16 or float16); otherwise it takes the gapped-slot form."""
+        return _is_covered_by_packed_depthwise_kernel(self.depthwise_conv)
 
     def sequence_packed_unsupported_reason(self) -> str | None:
         """Why ``forward_packed`` cannot run this module, or None when it can."""
@@ -637,3 +653,50 @@ class ConformerFeedForward(nn.Module):
             if self.use_bias:
                 nn.init.uniform_(self.linear1.bias, -ffn1_max, ffn1_max)
                 nn.init.uniform_(self.linear2.bias, -ffn2_max, ffn2_max)
+
+
+def _should_run_packed_depthwise_kernel(
+    conv_module: nn.Module, x: torch.Tensor, *, use_triton: bool | None = None
+) -> bool:
+    """Check whether ``ConformerConvolution.forward_packed`` runs ``conv_module`` with the Triton kernel of packed
+    rows.
+
+    The kernel covers the depthwise convolution the module builds (``CausalConv1D``, stride 1, no dilation,
+    zero padding) on CUDA in float32, bfloat16 or float16; other cases take the gapped-slot form, also float64,
+    which the kernel's float32 accumulation would round. ``use_triton`` has the meaning of the encoder's
+    option of that name: None uses the kernel when Triton is installed, False never, True even without Triton,
+    which then raises ``ModuleNotFoundError`` at the launch.
+    """
+    return (
+        (TRITON_AVAILABLE if use_triton is None else use_triton)
+        and x.is_cuda
+        and x.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and _is_covered_by_packed_depthwise_kernel(conv_module)
+    )
+
+
+def _is_covered_by_packed_depthwise_kernel(conv_module: nn.Module) -> bool:
+    """Check whether the Triton kernel of packed rows computes ``conv_module``: a ``CausalConv1D`` depthwise
+    convolution with stride 1, no dilation and zero padding of ``kernel_size - 1`` frames in all."""
+    return (
+        isinstance(conv_module, CausalConv1D)
+        and conv_module.groups == conv_module.in_channels == conv_module.out_channels
+        and conv_module.stride == (1,)
+        and conv_module.dilation == (1,)
+        and conv_module.padding == (0,)
+        and conv_module.padding_mode == 'zeros'
+        and conv_module.left_padding + conv_module.right_padding == conv_module.kernel_size[0] - 1
+    )
+
+
+def _run_packed_depthwise_kernel(conv_module: nn.Module, x: torch.Tensor, token_slots: torch.Tensor) -> torch.Tensor:
+    """Run the depthwise ``conv_module`` over the packed rows ``x`` with the Triton kernel.
+
+    Raises ``ModuleNotFoundError`` when Triton is not installed, which only ``use_triton=True`` reaches.
+    """
+    if not TRITON_AVAILABLE:
+        raise ModuleNotFoundError(
+            "use_triton=True asks for the Triton kernel of the packed depthwise convolution, but Triton is not "
+            f"installed. {TRITON_INSTALLATION_MESSAGE}"
+        )
+    return run_packed_depthwise_conv1d(x, conv_module.weight, conv_module.bias, token_slots, conv_module.left_padding)
