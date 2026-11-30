@@ -14,7 +14,7 @@
 # limitations under the License.
 
 """The OOMptimizer profiling batches of the AED model: their sizes, and a training step on them with and without
-the prompt loss mask (``use_loss_mask_for_prompt``), which reads the prompt lengths."""
+the prompt loss mask (``use_loss_mask_for_prompt``) and with the auxiliary CTC loss."""
 
 import importlib
 import sys
@@ -23,6 +23,10 @@ from pathlib import Path
 import pytest
 import torch
 from omegaconf import open_dict
+
+from nemo.collections.asr.models.aed_multitask_models import EncDecMultiTaskModel
+
+from tests.collections.asr.test_aed_aux_ctc import CTC_DECODER_CONFIG
 
 # the AED model fixture that the other AED tests share
 from tests.collections.asr.test_asr_multitask_model_bpe import asr_model  # noqa: F401
@@ -87,3 +91,23 @@ def test_aed_oomptimizer_batch_trains_with_and_without_the_prompt_loss_mask(asr_
             losses.append(asr_model.training_step(batch, batch_nb=0)["loss"])
     assert torch.isfinite(losses[1])
     torch.testing.assert_close(losses[1], losses[0])
+
+
+@pytest.mark.unit
+def test_aed_oomptimizer_batch_trains_with_aux_ctc(asr_model, oomptimizer):
+    """Check that the schema generates the transcripts as labels, which the auxiliary CTC loss reads."""
+    cfg = asr_model.cfg.copy()
+    with open_dict(cfg):
+        cfg.aux_ctc = {"ctc_loss_weight": 0.3, "decoder": CTC_DECODER_CONFIG}
+    model = EncDecMultiTaskModel(cfg=cfg)
+    model.configure_optimizers()
+    model.metric.eval = lambda **kwargs: {}
+    generator = oomptimizer.ProfilingBatchGenerator(model.oomptimizer_schema, start_batch_size=3, device="cpu")
+
+    batch = generator(input_seq_length=16000, output_seq_length=12)
+
+    assert batch.transcript.shape == (3, 12)
+    assert batch.transcript_lens.tolist() == [12, 12, 12]
+    # without labels for the transcripts, the CTC targets of the batch are empty and the step raises IndexError
+    loss = model.training_step(batch, batch_nb=0)["loss"]
+    assert torch.isfinite(loss)
