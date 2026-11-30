@@ -190,6 +190,11 @@ The values differ from the uncompiled layers by floating-point rounding, and dro
 The option cannot be combined with activation checkpointing of the encoder layers: the encoder raises an error.
 It needs a PyTorch whose ``torch._dynamo.config`` has ``optimize_ddp`` (written for torch 2.12): with another, the encoder and the decoder raise an error when they are built.
 
+``model.preprocessor.compile_packed: true`` compiles the feature computation of the sequence-packed training step (``train_ds.pack_sequences``) with ``torch.compile``,
+which speeds up the preprocessor; the STFT itself is not compiled, and evaluation and decoding run the uncompiled padded frontend.
+The first training steps take longer while it compiles, and the features equal those of the uncompiled frontend up to floating-point rounding.
+It needs the same PyTorch as ``compile_packed_layers`` (one whose ``torch._dynamo.config`` has ``optimize_ddp``): with another, the preprocessor raises an error when it is built.
+
 .. _rnn-encoder-api:
 
 .. autoclass:: nemo.collections.asr.modules.RNNEncoder
