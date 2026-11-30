@@ -50,6 +50,26 @@ Model Classes
     :members: setup_training_data, setup_optimization, setup_validation_data, setup_test_data, register_artifact
 
 
+Auxiliary CTC loss of EncDecMultiTaskModel
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``model.aux_ctc`` adds a CTC head on the encoder output of ``EncDecMultiTaskModel`` and trains with
+``(1 - ctc_loss_weight) * attention loss + ctc_loss_weight * CTC loss``, in the padded and in the sequence-packed training step.
+The CTC targets are the transcript tokens without the prompt; the Canary prompt formats already leave the end-of-text token out of them.
+The section has the schema and the defaults of the ``aux_ctc`` section of the hybrid RNNT-CTC models
+(``EncDecHybridRNNTCTCModel``), so that a weight or a reduction means the same in both:
+
+* ``decoder``: the config of the CTC head, e.g. a ``ConvASRDecoder``. ``feat_in: null`` takes the encoder output size and ``num_classes: -1`` the classes of the tokenizer (the blank is one more); both are written back to the config.
+* ``ctc_loss_weight`` (default ``0.5``): a number between 0 and 1, both excluded; at 0 nothing would train the CTC head, at 1 the attention decoder would get no loss.
+* ``ctc_reduction`` (default ``mean_batch``): a reduction of ``CTCLoss``. ``mean_volume`` divides the CTC loss by the number of target tokens (at least 1, so that a batch of empty transcripts stays finite), a per-token loss like the attention cross-entropy.
+* ``zero_infinity`` (default ``true``, the fixed value of the hybrid models): a transcript with more tokens than its utterance has encoder frames gets a zero CTC loss and gradient, so that it trains on the attention loss alone; ``false`` makes the loss infinite instead.
+
+``decoding`` and ``use_cer``, which configure the CTC decoding of the hybrid models' validation, raise ``ValueError``.
+
+The CTC head serves only as this auxiliary training loss: validation and inference (``transcribe``) use the attention decoder alone,
+so ``val_loss`` is the attention loss, comparable with the logged ``train_attn_loss`` rather than with the mixed ``train_loss``.
+
+
 .. _asr-api-modules:
 
 Modules
@@ -140,6 +160,40 @@ The packed path covers the training forward and backward and leaves out what the
 * learned positional encodings bound the sequence length by ``max_sequence_length`` as in the padded path;
 * a sequence without encoder states gets a zero cross-attention context, where the padded ``forward`` attends uniformly over its masked frames.
 
+``EncDecMultiTaskModel`` trains on sequence-packed batches when ``model.train_ds.pack_sequences`` is true.
+``PromptedAudioToTextLhotseDataset`` then collates a ``PackedPromptedAudioToTextMiniBatch`` (the samples of all utterances in one row, with their lengths and boundaries),
+and ``training_step`` runs the preprocessor, ``ConformerEncoder.forward_sequence_packed``, ``TransformerDecoderNM.forward_packed`` and the losses on token-flat tensors.
+Fill such batches to a budget of encoder frames with ``use_packed_sequence_sampling: true`` and ``batch_tokens`` (see the Lhotse dataloading documentation).
+The model raises at setup for the settings the packed step does not support:
+
+* ``pack_sequences`` or ``int16_audio`` in ``validation_ds`` or ``test_ds``: evaluation runs on padded batches;
+* ``int16_audio`` in ``train_ds`` without ``pack_sequences``: only the packed batches carry int16 audio;
+* a Transformer encoder between encoder and decoder (``transf_encoder.num_layers`` above 0);
+* ``loss.predict_last_k`` other than 0, which would keep the last tokens of the whole packed batch;
+* an encoder without ``forward_sequence_packed`` (``ConformerEncoder`` has one);
+* a CTC head (``model.aux_ctc.decoder``) without ``forward_packed`` (``ConvASRDecoder`` has one), or with adapters.
+
+The packed step logs the losses, ``learning_rate``, ``batch_size``, ``num_frames`` and ``num_tokens``; its batches have no padding, so it does not log ``input_to_padding_ratio`` and ``output_to_padding_ratio``,
+and it does not decode its batch, so it logs no ``training_batch`` metrics.
+
+In multi-GPU training, ``encoder.sync_max_audio_length: false`` keeps the encoder from reading the longest length across ranks back to the host at every step.
+
+With ``model.train_ds.int16_audio: true`` as well, the data loader workers decode the waveforms as 16-bit integers and keep them as ``int16`` through collation, pinning and the copy to the GPU (half the bytes of ``float32``);
+the preprocessor's ``forward_packed`` divides them by 32768 on the GPU, which gives the ``float32`` samples of the default path bit for bit.
+It reads single-source mono 16-bit PCM recordings from files or from memory (tarred datasets) without audio transforms and raises on other cuts, also with fault-tolerant audio loading.
+
+``model.encoder.compile_packed_layers: true`` compiles the layers of the sequence-packed encoder forward with ``torch.compile``,
+and ``model.transf_decoder.config_dict.compile_packed_layers: true`` the blocks of the packed decoder forward,
+which speeds up the training step; evaluation and decoding run the padded forward, which is not compiled.
+The first training steps take longer while the layers compile; batches of other sizes reuse the compiled layers.
+The values differ from the uncompiled layers by floating-point rounding, and dropout draws other random masks.
+The option cannot be combined with activation checkpointing of the encoder layers: the encoder raises an error.
+It needs a PyTorch whose ``torch._dynamo.config`` has ``optimize_ddp`` (written for torch 2.12): with another, the encoder and the decoder raise an error when they are built.
+
+``model.preprocessor.compile_packed: true`` compiles the feature computation of the sequence-packed training step (``train_ds.pack_sequences``) with ``torch.compile``,
+which speeds up the preprocessor; the STFT itself is not compiled, and evaluation and decoding run the uncompiled padded frontend.
+The first training steps take longer while it compiles, and the features equal those of the uncompiled frontend up to floating-point rounding.
+It needs the same PyTorch as ``compile_packed_layers`` (one whose ``torch._dynamo.config`` has ``optimize_ddp``): with another, the preprocessor raises an error when it is built.
 
 .. _rnn-encoder-api:
 

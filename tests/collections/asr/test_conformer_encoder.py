@@ -17,13 +17,21 @@ import functools
 import inspect
 import os
 import random
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from omegaconf import DictConfig, OmegaConf
+from torch._dynamo.utils import counters
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
+from torch.nn.parallel import DistributedDataParallel
 
 from nemo.collections.asr.models import EncDecCTCModel
+from nemo.collections.asr.modules import conformer_encoder as conformer_encoder_module
 from nemo.collections.asr.modules import transformer_encoder_utils
 from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
 from nemo.collections.asr.parts.packed_sequence import (
@@ -32,7 +40,9 @@ from nemo.collections.asr.parts.packed_sequence import (
     packed_slot_layout,
     unpack_encoder_output,
 )
+from nemo.collections.asr.parts.submodules import conformer_modules as conformer_modules_module
 from nemo.collections.asr.parts.submodules import packed_attention as packed_attention_module
+from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
 from nemo.collections.asr.parts.submodules.conformer_modules import (
     ConformerConvolution,
     ConformerFeedForward,
@@ -46,6 +56,8 @@ from nemo.collections.asr.parts.submodules.multi_head_attention import (
 from nemo.collections.asr.parts.submodules.subsampling import ConvSubsampling
 from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
+from tests.collections.asr.numerics_test_utils import calc_rel_error
+from tests.collections.asr.packed_compile_test_utils import clear_packed_compile_caches
 
 
 class TestStochasticDepth:
@@ -606,6 +618,143 @@ class TestPackedConformerConvolution:
         packed_out.square().sum().backward()
         torch.testing.assert_close(packed_in.grad[valid], padded_in.grad[valid])
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "kernel_size,stride,padding,expected",
+        [(5, 1, None, (4, 0)), (3, 2, None, (2, 1)), (5, 1, 2, (2, 2)), (4, 1, [1, 2], (1, 2))],
+        ids=["causal", "causal_strided", "symmetric", "asymmetric"],
+    )
+    def test_causal_conv1d_reports_its_padding(self, kernel_size, stride, padding, expected):
+        """Check that CausalConv1D reports the zero frames it adds before and after its input, for the causal
+        default, a stride, an integer and a [left, right] padding."""
+        conv = CausalConv1D(4, 4, kernel_size, stride=stride, padding=padding)
+        assert (conv.left_padding, conv.right_padding) == expected
+
+    @pytest.mark.unit
+    def test_packed_row_kernel_runs_only_the_depthwise_convolution_it_covers(self, monkeypatch):
+        """Check the choice of the packed row kernel: a CausalConv1D depthwise convolution of the module on CUDA
+        with Triton in float32, bfloat16 or float16; the CPU, float64, a missing Triton, use_triton=False, another
+        convolution class, a stride, a dilation, the groups or the padding of a different convolution take the gapped
+        form; use_triton=True asks for the kernel even without Triton. A stand-in tensor carries ``is_cuda`` and
+        ``dtype``, so the check runs without a GPU."""
+        monkeypatch.setattr(conformer_modules_module, "TRITON_AVAILABLE", True)
+        cuda_x, cpu_x = SimpleNamespace(is_cuda=True, dtype=torch.float32), torch.zeros(1)
+        cuda_float64_x = SimpleNamespace(is_cuda=True, dtype=torch.float64)
+        runs_kernel = conformer_modules_module._should_run_packed_depthwise_kernel
+        depthwise = ConformerConvolution(d_model=8, kernel_size=9).depthwise_conv
+        causal_depthwise = ConformerConvolution(d_model=8, kernel_size=5, conv_context_size="causal").depthwise_conv
+        assert runs_kernel(depthwise, cuda_x) and runs_kernel(causal_depthwise, cuda_x)
+        assert not runs_kernel(depthwise, cpu_x)
+        assert not runs_kernel(depthwise, cuda_float64_x)
+        for dtype in (torch.bfloat16, torch.float16):
+            assert runs_kernel(depthwise, SimpleNamespace(is_cuda=True, dtype=dtype)), dtype
+        for conv in (
+            torch.nn.Conv1d(8, 8, 9, padding=4, groups=8),
+            CausalConv1D(8, 8, 9, stride=2, padding=None, groups=8),
+            CausalConv1D(8, 8, 9, dilation=2, padding=None, groups=8),
+            CausalConv1D(8, 8, 9, padding=[4, 4], groups=1),
+            CausalConv1D(8, 8, 9, padding=1, groups=8),  # an output longer than the input
+        ):
+            assert not runs_kernel(conv, cuda_x), conv
+        assert not runs_kernel(depthwise, cuda_x, use_triton=False)
+        monkeypatch.setattr(conformer_modules_module, "TRITON_AVAILABLE", False)
+        assert not runs_kernel(depthwise, cuda_x)
+        assert runs_kernel(depthwise, cuda_x, use_triton=True)
+
+    @pytest.mark.unit
+    def test_use_triton_without_triton_raises_on_the_packed_forward(self, monkeypatch):
+        """Check that use_triton=True without Triton raises ModuleNotFoundError with the installation message on the
+        packed forward that would launch the kernel, while the default use_triton=None takes the gapped form. The
+        kernel check sees a CUDA stand-in, so the test runs without a GPU."""
+        monkeypatch.setattr(conformer_modules_module, "TRITON_AVAILABLE", False)
+        check = conformer_modules_module._should_run_packed_depthwise_kernel
+        monkeypatch.setattr(
+            conformer_modules_module,
+            "_should_run_packed_depthwise_kernel",
+            lambda conv_module, x, **kwargs: check(
+                conv_module, SimpleNamespace(is_cuda=True, dtype=x.dtype), **kwargs
+            ),
+        )
+        module = ConformerConvolution(d_model=6, kernel_size=5).eval()
+        packed = pack_encoder_output(torch.randn(2, 7, 6), torch.tensor([7, 3]))
+        layout = packed_slot_layout(packed, gap=4)
+        assert module.forward_packed(packed.data, layout).shape == (10, 6)
+        module.use_triton = True
+        with pytest.raises(ModuleNotFoundError, match="Triton is not installed"):
+            module.forward_packed(packed.data, layout)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("use_triton", [None, False, True])
+    def test_encoder_warns_when_use_triton_asks_for_a_conv_module_the_kernel_does_not_cover(
+        self, monkeypatch, use_triton
+    ):
+        """Check that use_triton=True with a conv module whose depthwise convolution the packed row kernel does not
+        cover (a plain Conv1d here) logs a warning at construction, as the subsampling kernels do, and that the
+        modules the encoder builds by default and the other use_triton values log none."""
+        warnings = []
+        monkeypatch.setattr(
+            conformer_encoder_module.logging, "warning", lambda msg, *args, **kwargs: warnings.append(str(msg))
+        )
+        ConformerEncoder(feat_in=10, n_layers=2, d_model=8, use_triton=use_triton)
+        assert not any("packed depthwise" in message for message in warnings)
+        ConformerEncoder(
+            feat_in=10, n_layers=2, d_model=8, use_triton=use_triton, conv=_ConformerConvolutionWithPlainDepthwise
+        )
+        assert any("packed depthwise" in message for message in warnings) == (use_triton is True)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("use_triton", [None, False, True])
+    def test_encoder_use_triton_reaches_the_packed_conv_modules(self, use_triton):
+        """Check that the encoder's use_triton, the switch of its subsampling kernels, also switches the packed row
+        kernel of its ConformerConvolution modules."""
+        encoder = ConformerEncoder(feat_in=10, n_layers=2, d_model=8, use_triton=use_triton)
+        assert [layer.conv.use_triton for layer in encoder.layers] == [use_triton, use_triton]
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="CUDA and Triton are required")
+    @pytest.mark.parametrize("kernel_size,conv_context_size", [(9, None), (4, None), (5, "causal")])
+    def test_cuda_runs_the_packed_row_kernel_and_matches_the_gapped_form(
+        self, monkeypatch, kernel_size, conv_context_size
+    ):
+        """Check float32 on CUDA against float64 on the CPU in evaluation mode: there the batch normalization passes a
+        gradient to the depthwise bias, which the batch statistics of training mode cancel (a zero to compare)."""
+        monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+        calls = []
+        original_run_conv = conformer_modules_module.run_packed_depthwise_conv1d
+        monkeypatch.setattr(
+            conformer_modules_module,
+            "run_packed_depthwise_conv1d",
+            lambda *args: calls.append(1) or original_run_conv(*args),
+        )
+        torch.manual_seed(1)
+        module = ConformerConvolution(d_model=48, kernel_size=kernel_size, conv_context_size=conv_context_size)
+        # running statistics away from the initial zero mean and unit variance
+        module.batch_norm.running_mean.uniform_(-0.5, 0.5)
+        module.batch_norm.running_var.uniform_(0.5, 2.0)
+        reference = copy.deepcopy(module).double().eval()
+        module = module.cuda().eval()
+        lengths = torch.tensor([300, 1, 3, 77, 9])
+        padded = torch.randn(len(lengths), 300, 48, dtype=torch.float64)
+        outputs, grads = {}, {}
+        for name, conv_module, device, dtype in (
+            ("cuda", module, "cuda", torch.float32),
+            ("cpu", reference, "cpu", None),
+        ):
+            packed = pack_encoder_output(padded.to(device=device, dtype=dtype or padded.dtype), lengths.to(device))
+            data = packed.data.detach().requires_grad_()
+            out = conv_module.forward_packed(data, packed_slot_layout(packed, gap=kernel_size - 1))
+            loss_weights = torch.linspace(-1, 1, out.numel(), dtype=torch.float64).view_as(out)
+            (out * loss_weights.to(device=device, dtype=out.dtype)).sum().backward()
+            outputs[name] = out.detach().double().cpu()
+            grads[name] = [data.grad.double().cpu()] + [p.grad.double().cpu() for p in conv_module.parameters()]
+        assert calls
+        # the float32 sums of the pointwise convolutions and the normalization reach 1.1e-5 (kernel size 4);
+        # the depthwise kernel alone is held to 1e-5 in test_packed_depthwise_conv.py
+        assert calc_rel_error(outputs["cuda"], outputs["cpu"]) < 1e-4
+        for actual, expected in zip(grads["cuda"], grads["cpu"], strict=True):
+            assert calc_rel_error(actual, expected) < 1e-4
+
 
 class TestPackedConformerEncoder:
     """forward_sequence_packed against forward at the valid frames, for the three attention types."""
@@ -659,6 +808,135 @@ class TestPackedConformerEncoder:
             encoder.forward_sequence_packed(pack_encoder_output(features.transpose(1, 2), lengths), lengths - 1)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("self_attention_model", ["rel_pos", "rope"])
+    def test_compiled_layers_match_eager(self, self_attention_model):
+        """Check that compile_packed_layers gives the outputs and gradients of the eager layers through torch.compile.
+
+        The loss is a random projection of the output: the final layer norm makes a plain sum of squares almost
+        constant, which leaves only rounding noise as the gradient of the earlier layers.
+        The gradients that are zero in exact arithmetic (key biases under the softmax, the depthwise bias before
+        batch normalization) are rounding noise in both forms; the tolerance is relative to the largest gradient.
+        """
+        torch._dynamo.reset()
+        eager_encoder = _packed_encoder(self_attention_model=self_attention_model).train()
+        compiled_encoder = _packed_encoder(
+            self_attention_model=self_attention_model, compile_packed_layers=True
+        ).train()
+        compiled_encoder.load_state_dict(eager_encoder.state_dict())
+        for lengths in (torch.tensor([20, 13]), torch.tensor([17, 9, 30])):
+            outputs, grads = {}, {}
+            for role, encoder in (("eager", eager_encoder), ("compiled", compiled_encoder)):
+                encoder.zero_grad()
+                features = _packed_test_features(lengths, dtype=torch.float32).transpose(1, 2)
+                out = encoder.forward_sequence_packed(pack_encoder_output(features, lengths))
+                weights = torch.randn(out.data.shape, generator=torch.Generator().manual_seed(3))
+                (out.data * weights).sum().backward()
+                outputs[role] = out.data.detach()
+                grads[role] = {name: p.grad.clone() for name, p in encoder.named_parameters() if p.grad is not None}
+            torch.testing.assert_close(outputs["compiled"], outputs["eager"], rtol=1e-4, atol=1e-5)
+            assert grads["compiled"].keys() == grads["eager"].keys()
+            max_reference_grad = max(float(grad.abs().max()) for grad in grads["eager"].values())
+            for name, eager_grad in grads["eager"].items():
+                torch.testing.assert_close(
+                    grads["compiled"][name], eager_grad, rtol=1e-4, atol=1e-5 * max_reference_grad, msg=name
+                )
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+    @pytest.mark.parametrize("self_attention_model", ["rel_pos", "rope"])
+    def test_compiled_layers_do_not_recompile_for_new_batch_shapes(self, self_attention_model):
+        """Check that on CUDA one compiled graph without breaks (the rel_pos Triton kernel, or FlashAttention
+        varlen with the rotary embedding fused into the graph) serves batches of other frame counts, utterance
+        counts and longest utterances."""
+        torch._dynamo.reset()
+        counters.clear()
+        torch.manual_seed(5)
+        options = dict(self_attention_model=self_attention_model, dropout=0.1)
+        encoder = _packed_encoder(compile_packed_layers=True, **options).cuda().train()
+        unique_graph_counts = []
+        for lengths in ([40, 26], [33, 18, 61], [50, 7, 12, 90]):
+            lengths = torch.tensor(lengths, device="cuda")
+            features = _packed_test_features(lengths, dtype=torch.float32, device="cuda").transpose(1, 2)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                out = encoder.forward_sequence_packed(pack_encoder_output(features, lengths))
+            out.data.float().square().sum().backward()
+            unique_graph_counts.append(counters["stats"]["unique_graphs"])
+        assert unique_graph_counts[2] == unique_graph_counts[1], unique_graph_counts
+        assert not counters["graph_break"], dict(counters["graph_break"])
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+    @pytest.mark.parametrize("self_attention_model", ["rel_pos", "rope"])
+    def test_compiled_layers_match_eager_on_cuda_in_bfloat16(self, self_attention_model):
+        """Check that on CUDA without dropout (evaluation mode) the compiled layers give the eager result up to
+        bfloat16 rounding, compared in norm: the fused kernels round single elements differently."""
+        torch._dynamo.reset()
+        torch.manual_seed(5)
+        options = dict(self_attention_model=self_attention_model, dropout=0.1)
+        compiled_encoder = _packed_encoder(compile_packed_layers=True, **options).cuda().eval()
+        eager_encoder = _packed_encoder(**options).cuda().eval()
+        eager_encoder.load_state_dict(compiled_encoder.state_dict())
+        lengths = torch.tensor([50, 7, 12, 90], device="cuda")
+        features = _packed_test_features(lengths, dtype=torch.float32, device="cuda").transpose(1, 2)
+        packed = pack_encoder_output(features, lengths)
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            compiled_out = compiled_encoder.forward_sequence_packed(packed).data.float()
+            eager_out = eager_encoder.forward_sequence_packed(packed).data.float()
+        assert (compiled_out - eager_out).norm() <= 1e-2 * eager_out.norm()
+
+    @pytest.mark.unit
+    def test_compiled_layers_refuse_activation_checkpointing(self):
+        """Check that compile_packed_layers raises for layers wrapped in CheckpointWrapper instead of running
+        them uncompiled."""
+        encoder = _packed_encoder(compile_packed_layers=True).double().eval()
+        for index in range(len(encoder.layers)):
+            encoder.layers[index] = checkpoint_wrapper(encoder.layers[index])
+        lengths = torch.tensor([20, 13])
+        with pytest.raises(ValueError, match="activation checkpointing"):
+            encoder.forward_sequence_packed(_packed_test_features(lengths), lengths)
+
+    @pytest.mark.unit
+    def test_compiled_layers_refuse_a_pytorch_without_optimize_ddp_at_construction(self, monkeypatch):
+        """Check that compile_packed_layers raises when the encoder is built, not at the first training step, for a
+        PyTorch whose Dynamo config has no optimize_ddp to turn off."""
+        monkeypatch.delattr(torch._dynamo.config, "optimize_ddp")
+        clear_packed_compile_caches()
+        try:
+            with pytest.raises(RuntimeError, match="optimize_ddp"):
+                _packed_encoder(compile_packed_layers=True)
+            _packed_encoder()  # without the option nothing is compiled or checked
+        finally:
+            clear_packed_compile_caches()
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    # two spawned processes that compile the layers in two precisions take minutes: run with the GPU tests,
+    # not in every CPU job (the processes themselves use gloo on the CPU)
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="slow multi-process test, run in the GPU jobs")
+    @pytest.mark.timeout(1200)
+    def test_compiled_layers_train_under_distributed_data_parallel(self, tmp_path):
+        """Check compile_packed_layers inside DistributedDataParallel on 2 ranks (gloo): the averaged gradients of the
+        eager layers in float32, and with a bfloat16-compressed all-reduce, see ``_run_compiled_layers_under_ddp``."""
+        mp.spawn(_run_compiled_layers_under_ddp, args=(2, str(tmp_path / "ddp_init"), "gloo"), nprocs=2, join=True)
+
+    @pytest.mark.unit
+    def test_output_carries_the_host_lengths(self):
+        """Check that the output carries the host copy of its lengths: computed by the subsampling, passed on
+        without one."""
+        lengths = torch.tensor([20, 13])
+        features = pack_encoder_output(_packed_test_features(lengths).transpose(1, 2), lengths)
+        out = _packed_encoder().double().eval().forward_sequence_packed(features)
+        assert out.host_lengths.device.type == "cpu" and torch.equal(out.host_lengths, out.lengths)
+        encoder = _packed_encoder(pre_encode=None, subsampling_factor=1).double().eval()
+        assert torch.equal(encoder.forward_sequence_packed(features).host_lengths, lengths)
+        without_host_lengths = PackedEncoderActivations.from_validated(
+            features.data, features.lengths, features.cu_seqlens, features.max_seqlen
+        )
+        assert encoder.forward_sequence_packed(without_host_lengths).host_lengths is None
+
+    @pytest.mark.unit
     def test_output_padding_is_zero_whatever_the_input_padding(self):
         """Normalized packed features carry a (B, feat_in) padding tensor; the encoder output pads with zeros."""
         torch.manual_seed(5)
@@ -697,8 +975,6 @@ class TestPackedConformerEncoder:
         The wrapped layer's packed forward runs once in the forward and once more in the backward (the recompute),
         and outputs, lengths and gradients equal the unwrapped encoder's.
         """
-        from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
-
         torch.manual_seed(5)
         lengths = torch.tensor([20, 13])
         features = _packed_test_features(lengths).requires_grad_()
@@ -1323,6 +1599,21 @@ class TestPackedConformerEncoderCuda:
             assert (parameter.grad - reference).norm() <= 0.1 * reference.norm() + 1e-5, name
 
     @pytest.mark.unit
+    @pytest.mark.timeout(1200)  # a spawned process that compiles the layers in two precisions
+    @pytest.mark.parametrize("self_attention_model", ["rel_pos", "rope"])
+    def test_compiled_layers_train_under_distributed_data_parallel(self, self_attention_model, tmp_path):
+        """Check compile_packed_layers in DistributedDataParallel on one GPU (NCCL): the eager gradients in float32,
+        and in the training precision as close to them as the eager layers, see ``_run_compiled_layers_under_ddp``."""
+        if self_attention_model == "rope" and not self._half_precision_flash_attention_available():
+            pytest.skip("requires a variable-length FlashAttention provider")
+        mp.spawn(
+            _run_compiled_layers_under_ddp,
+            args=(1, str(tmp_path / "ddp_init"), "nccl", self_attention_model),
+            nprocs=1,
+            join=True,
+        )
+
+    @pytest.mark.unit
     @pytest.mark.parametrize("self_attention_model", ["abs_pos", "rope"])
     def test_attention_dropout_runs_through_flash_attention_in_bf16(self, self_attention_model):
         if not self._half_precision_flash_attention_available():
@@ -1582,8 +1873,6 @@ class TestCacheAwareTraining:
 
     @pytest.mark.unit
     def test_activation_checkpointing_preserves_pad_and_drop(self, cache_aware_model_cfg):
-        from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
-
         torch.manual_seed(0)
         encoder = ConformerEncoder.from_config_dict(cache_aware_model_cfg.encoder).cpu().train()
         wrapped = copy.deepcopy(encoder)
@@ -1675,3 +1964,100 @@ class TestCacheAwareTraining:
             streamed = torch.cat(outputs, dim=-1)
             assert streamed.shape[-1] == train_len[i].item()
             torch.testing.assert_close(train_out[i, :, : train_len[i]], streamed, atol=1e-5, rtol=1e-5)
+
+
+class _PackedEncoderModule(torch.nn.Module):
+    """The packed output rows of an encoder as the forward of a module, to wrap in DistributedDataParallel."""
+
+    def __init__(self, encoder):
+        super().__init__()
+        self.encoder = encoder
+
+    def forward(self, features, lengths):
+        return self.encoder.forward_sequence_packed(features, lengths).data
+
+
+def _run_compiled_layers_under_ddp(rank, world_size, init_file, backend, self_attention_model="rel_pos"):
+    """Run on one rank two training steps of the packed encoder with eager and with compiled layers, each wrapped in
+    DistributedDataParallel with the options of the AED training runs (static graph, gradients as bucket views).
+
+    In float32 with a float32 all-reduce the compiled layers give the eager gradients up to rounding. With the
+    training precision (bfloat16 autocast on CUDA, bfloat16-compressed all-reduce) the compiled gradients are as
+    close to the float32 ones as the eager gradients are. The layers hold 1.5 MB of parameters, more than the first
+    gradient bucket (1 MB), so Dynamo's DDP optimizer would split their graphs at a bucket boundary.
+    """
+    uses_nccl = backend == "nccl"
+    device = torch.device("cuda", rank) if uses_nccl else torch.device("cpu")
+    if uses_nccl:
+        torch.cuda.set_device(device)
+        # float32 means float32: no TF32 in the matmuls and convolutions of this process
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    dist.init_process_group(backend, init_method=f"file://{init_file}", rank=rank, world_size=world_size)
+    try:
+        options = dict(device=device, rank=rank, self_attention_model=self_attention_model)
+        reference_grads = _calc_ddp_gradients(compile_packed_layers=False, training_precision=False, **options)
+        max_reference_grad = max(float(grad.abs().max()) for grad in reference_grads.values())
+        compiled_grads = _calc_ddp_gradients(compile_packed_layers=True, training_precision=False, **options)
+        assert compiled_grads.keys() == reference_grads.keys()
+        for name, grad in reference_grads.items():
+            # the gradients that are zero in exact arithmetic are rounding noise, hence a floor at the largest one
+            error = float((compiled_grads[name] - grad).norm())
+            assert error <= 1e-4 * float(grad.norm()) + 1e-6 * max_reference_grad, (
+                name,
+                error,
+                float(grad.norm()),
+                max_reference_grad,
+            )
+        eager_grads = _calc_ddp_gradients(compile_packed_layers=False, training_precision=True, **options)
+        compiled_grads = _calc_ddp_gradients(compile_packed_layers=True, training_precision=True, **options)
+        for name, grad in reference_grads.items():
+            eager_error = float((eager_grads[name] - grad).norm())
+            error = float((compiled_grads[name] - grad).norm())
+            assert error <= 1.5 * eager_error + 2e-4 * max_reference_grad, (
+                name,
+                error,
+                eager_error,
+                float(grad.norm()),
+                max_reference_grad,
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def _calc_ddp_gradients(*, device, rank, self_attention_model, compile_packed_layers, training_precision):
+    """Return the parameter gradients of two packed training steps under DDP, averaged over all ranks."""
+    torch.manual_seed(0)
+    encoder = _packed_encoder(
+        self_attention_model=self_attention_model, d_model=128, n_heads=4, compile_packed_layers=compile_packed_layers
+    )
+    model = DistributedDataParallel(
+        _PackedEncoderModule(encoder.to(device).train()),
+        device_ids=[device] if device.type == "cuda" else None,
+        bucket_cap_mb=1,
+        static_graph=True,
+        gradient_as_bucket_view=True,
+    )
+    if training_precision:
+        model.register_comm_hook(None, default_hooks.bf16_compress_hook)
+    # the ranks see different batches, and the second step other shapes than the first
+    for lengths in ([40 + rank, 26], [33, 18 + 5 * rank, 61]):
+        lengths = torch.tensor(lengths, device=device)
+        features = _packed_test_features(lengths, dtype=torch.float32, device=device)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=training_precision and device.type == "cuda"):
+            out = model(features, lengths)
+        weights = torch.randn(out.shape, generator=torch.Generator().manual_seed(3)).to(device)
+        (out.float() * weights).sum().backward()
+    return {name: p.grad.clone() for name, p in encoder.named_parameters() if p.grad is not None}
+
+
+class _ConformerConvolutionWithPlainDepthwise(ConformerConvolution):
+    """A conv module whose depthwise convolution is a plain Conv1d, which the packed row kernel does not cover."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        channels = self.depthwise_conv.in_channels
+        kernel_size = self.depthwise_conv.kernel_size[0]
+        self.depthwise_conv = torch.nn.Conv1d(
+            channels, channels, kernel_size, padding=(kernel_size - 1) // 2, groups=channels
+        )
