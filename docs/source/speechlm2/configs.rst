@@ -327,6 +327,12 @@ backend per branch, device and precision:
   ``sequence_packed_unsupported_reason`` names, the chunking front end) hold in
   both modes.
 
+The depthwise convolution of a packed ``ConformerEncoder`` branch also runs a Triton
+kernel on CUDA, over the frame rows of the packed batch instead of padded slots. Its
+switch is the encoder's ``use_triton``, the switch of the fused subsampling kernels
+(see the ASR configuration docs, "Fused Subsampling Kernels Config"); ``false``
+returns to the PyTorch form.
+
 DuplexS2SModel Configuration
 -----------------------------
 

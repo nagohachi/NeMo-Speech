@@ -29,12 +29,17 @@ from nemo.collections.asr.models.configs import CacheAwareStreamingConfig
 from nemo.collections.asr.parts.mixins.streaming import StreamingEncoder
 from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
+    compile_forward_packed,
     pack_encoder_output,
     packed_slot_layout,
 )
 from nemo.collections.asr.parts.preprocessing.features import ZERO_LEVEL_SPEC_DB_VAL
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
-from nemo.collections.asr.parts.submodules.conformer_modules import ConformerLayer, build_self_attention
+from nemo.collections.asr.parts.submodules.conformer_modules import (
+    ConformerConvolution,
+    ConformerLayer,
+    build_self_attention,
+)
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     LocalAttRelPositionalEncoding,
     MultiHeadAttention,
@@ -100,14 +105,22 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         subsampling_conv_channels (int): the size of the convolutions in the subsampling module
             Defaults to -1 which would set it to d_model.
         use_triton (bool, Optional): use the fused Triton subsampling kernels, for CUDA input with
-            'dw_striding' subsampling. Defaults to None, enabling them whenever Triton is
-            installed. Export always uses the PyTorch path.
+            'dw_striding' subsampling, and the Triton kernel of the depthwise convolution of the
+            ``ConformerConvolution`` modules in ``forward_sequence_packed``. Defaults to None, enabling them
+            whenever Triton is installed. Export always uses the PyTorch path.
         packed_rel_pos_attention (str): the backend of 'rel_pos' attention over packed sequences
             (``forward_sequence_packed``) on CUDA: 'triton', the fused attention kernel with attention
             dropout wherever Triton is installed (FlexAttention otherwise), or 'flex', FlexAttention always,
             the backend before the kernel, which computes in float32 and has no attention dropout.
             Keyword-only; defaults to 'triton'. In float64 both run the dense reference attention.
             A limited attention context runs FlexAttention with either value: the kernel has no key window.
+        compile_packed_layers (bool): run every layer of ``forward_sequence_packed`` through ``torch.compile``
+            with a dynamic frame count, one compiled function for all layers. Inductor fuses the normalizations,
+            activations, dropout, dtype conversions and residual additions around the matmuls and the attention
+            kernel; the values change by floating-point rounding (summation order, intermediates kept in float32)
+            and the dropout masks come from Inductor's random number generator.
+            The padded forward is not compiled, and layers wrapped for activation checkpointing are refused.
+            Keyword-only; defaults to False.
         reduction (str, Optional): the method of reduction, choices=['pooling', 'striding']. If no value
             is passed, then no reduction is performed and the models runs with the original 4x subsampling.
         reduction_position (int, Optional): the index of the layer to apply reduction. If -1, apply reduction
@@ -393,6 +406,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         norm: ModuleBlock | None = None,
         *,
         packed_rel_pos_attention: str = 'triton',
+        compile_packed_layers: bool = False,
     ):
         super().__init__()
         d_ff = d_model * ff_expansion_factor
@@ -407,6 +421,9 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         if packed_rel_pos_attention not in ('triton', 'flex'):
             raise ValueError(f"packed_rel_pos_attention must be 'triton' or 'flex', got {packed_rel_pos_attention!r}.")
         self.packed_rel_pos_attention = packed_rel_pos_attention
+        self.compile_packed_layers = compile_packed_layers
+        if compile_packed_layers:
+            compile_forward_packed()  # raises for a PyTorch it cannot patch now, not at the first training step
         self.global_tokens = global_tokens
         self.global_attn_separate = global_attn_separate
         self.global_tokens_spacing = global_tokens_spacing
@@ -575,6 +592,15 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 norm=norm,
             )
             self.layers.append(layer)
+        conv_modules = [layer.conv for layer in self.layers if isinstance(layer.conv, ConformerConvolution)]
+        for conv_module in conv_modules:
+            # one switch for the Triton kernels of the encoder: the subsampling and the packed depthwise conv
+            conv_module.use_triton = use_triton
+        if use_triton and not all(conv_module.supports_packed_depthwise_kernel() for conv_module in conv_modules):
+            logging.warning(
+                "use_triton=True was requested, but the packed depthwise convolution kernel only covers CausalConv1D "
+                "depthwise convolutions with stride 1 and no dilation, falling back to PyTorch for the others."
+            )
         if self.layers and conv is not None:
             # the conv block decides the kernel and the context, whatever its form; the streaming caches follow
             # the module it built
@@ -942,7 +968,11 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             if isinstance(_unwrap_checkpoint(self.pre_encode), nn.Linear):
                 # the input's padding metadata describes features, not the projected states
                 packed = PackedEncoderActivations.from_validated(
-                    self.pre_encode(packed.data), packed.lengths, packed.cu_seqlens, packed.max_seqlen
+                    self.pre_encode(packed.data),
+                    packed.lengths,
+                    packed.cu_seqlens,
+                    packed.max_seqlen,
+                    host_lengths=packed.host_lengths,
                 )
             else:
                 packed = _forward_packed_module(self.pre_encode, packed)
@@ -993,11 +1023,15 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         conv_gap = max(layer.conv.kernel_size for layer in self.layers) - 1
         conv_layout = packed_slot_layout(packed, gap=conv_gap)
 
+        if self.compile_packed_layers and any(isinstance(layer, CheckpointWrapper) for layer in self.layers):
+            raise ValueError(
+                "compile_packed_layers cannot be combined with activation checkpointing: the layers are wrapped in "
+                "CheckpointWrapper, which the compiled packed forward does not run. Disable one of the two."
+            )
+        forward_layer = compile_forward_packed() if self.compile_packed_layers else _forward_packed_module
         for lth, (drop_prob, layer) in enumerate(zip(self.layer_drop_probs, self.layers)):
             original_signal = x
-            x = _forward_packed_module(
-                layer, x, attention_context=attention_context, conv_layout=conv_layout, pos_emb=pos_emb
-            )
+            x = forward_layer(layer, x, attention_context=attention_context, conv_layout=conv_layout, pos_emb=pos_emb)
             # stochastic depth as in forward_internal
             if self.training and drop_prob > 0.0:
                 should_drop = torch.rand(1) < drop_prob
@@ -1009,7 +1043,9 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         if self.out_proj is not None:
             x = self.out_proj(x)
         # encoder outputs pad with zeros, whatever padding metadata the input carried
-        return PackedEncoderActivations.from_validated(x, packed.lengths, packed.cu_seqlens, packed.max_seqlen)
+        return PackedEncoderActivations.from_validated(
+            x, packed.lengths, packed.cu_seqlens, packed.max_seqlen, host_lengths=packed.host_lengths
+        )
 
     @property
     def supports_sequence_packed_output(self) -> bool:
