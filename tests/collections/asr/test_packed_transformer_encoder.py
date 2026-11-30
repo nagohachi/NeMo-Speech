@@ -15,6 +15,8 @@
 import builtins
 import copy
 import gc
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -29,6 +31,7 @@ from nemo.collections.asr.modules.transformer_encoder import (
 )
 from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
+    lengths_to_cu_seqlens,
     pack_encoder_output,
     packed_encoder_position_ids,
     packed_sequence_ids,
@@ -156,12 +159,14 @@ def test_packed_encoder_output_pytree_transforms_do_not_revalidate_temporary_lea
     assert restored.max_seqlen == packed.max_seqlen
     assert restored.padding_value == packed.padding_value
     assert restored.padded_length == packed.padded_length
+    assert restored.host_lengths is packed.host_lengths
     assert placeholder.data is None
     assert placeholder.lengths is None
     assert placeholder.cu_seqlens is None
     assert placeholder.max_seqlen is None
     assert placeholder.padding_value is None
     assert placeholder.padded_length is None
+    assert placeholder.host_lengths is None
 
 
 def _make_encoder(*, position: str, attention: str = "full", qk_norm: bool = False, rotary_fraction: float = 1.0):
@@ -438,24 +443,88 @@ def test_sequence_packed_flash_device_probe_is_cached(monkeypatch):
         transformer_encoder_utils_module._get_flash_attention_varlen_for_device.cache_clear()
 
 
-def test_flash_attention_varlen_aten_provider_is_reported(monkeypatch):
-    if getattr(torch.ops.aten, "_flash_attention_forward", None) is None:
-        pytest.skip("PyTorch build does not expose the ATen FlashAttention operator")
-    original_import = builtins.__import__
+def test_flash_attention_varlen_uses_aten_without_flash_attn(monkeypatch):
+    """Check that without flash-attn the ATen provider is used, without importing flash-attn."""
+    _skip_without_aten_flash_attention()
+    monkeypatch.setattr(transformer_encoder_utils_module, "_FLASH_ATTN_INSTALLED", False)
+    monkeypatch.setattr(transformer_encoder_utils_module, "_import_flash_attn_varlen", _fail_on_import)
+    provider = transformer_encoder_utils_module._get_flash_attention_varlen()
+    assert provider is transformer_encoder_utils_module._run_torch_flash_attention_varlen
+    assert provider._sequence_packed_provider == "aten"
 
-    def import_without_external_flash(name, *args, **kwargs):
-        if name == "flash_attn":
-            raise ImportError("simulate flash-attn not installed")
-        return original_import(name, *args, **kwargs)
 
-    transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
-    monkeypatch.setattr(builtins, "__import__", import_without_external_flash)
+def test_flash_attention_varlen_falls_back_to_aten_with_a_warning_when_flash_attn_raises_import_error(monkeypatch):
+    """Check that an installed flash-attn whose import raises ImportError falls back to the ATen provider and logs
+    a warning."""
+    _skip_without_aten_flash_attention()
+    warnings = []
+    monkeypatch.setattr(transformer_encoder_utils_module, "_FLASH_ATTN_INSTALLED", True)
+    monkeypatch.setattr(builtins, "__import__", _make_import_raising(ImportError))
+    monkeypatch.setattr(transformer_encoder_utils_module.logging, "warning", warnings.append)
+    transformer_encoder_utils_module._import_flash_attn_varlen.cache_clear()
     try:
         provider = transformer_encoder_utils_module._get_flash_attention_varlen()
-        assert provider is not None
-        assert provider._sequence_packed_provider == "aten"
     finally:
-        transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+        transformer_encoder_utils_module._import_flash_attn_varlen.cache_clear()
+    assert provider is transformer_encoder_utils_module._run_torch_flash_attention_varlen
+    assert len(warnings) == 1 and "cannot be imported" in warnings[0]
+
+
+def test_flash_attention_varlen_raises_other_errors_of_a_broken_flash_attn(monkeypatch):
+    """Check that an error other than ImportError from importing flash-attn, such as the OSError of a CUDA extension
+    built for another ABI, propagates instead of switching to the ATen provider."""
+    monkeypatch.setattr(transformer_encoder_utils_module, "_FLASH_ATTN_INSTALLED", True)
+    monkeypatch.setattr(builtins, "__import__", _make_import_raising(OSError))
+    transformer_encoder_utils_module._import_flash_attn_varlen.cache_clear()
+    try:
+        with pytest.raises(OSError, match="undefined symbol"):
+            transformer_encoder_utils_module._get_flash_attention_varlen()
+    finally:
+        transformer_encoder_utils_module._import_flash_attn_varlen.cache_clear()
+
+
+def test_flash_attention_varlen_prefers_flash_attn(monkeypatch):
+    """Check that an installed flash-attn provides the varlen implementation."""
+    monkeypatch.setattr(transformer_encoder_utils_module, "_FLASH_ATTN_INSTALLED", True)
+    monkeypatch.setitem(sys.modules, "flash_attn", _make_fake_flash_attn_module())
+    transformer_encoder_utils_module._import_flash_attn_varlen.cache_clear()
+    try:
+        assert transformer_encoder_utils_module._get_flash_attention_varlen() is _fail_on_flash_attn_varlen_call
+    finally:
+        transformer_encoder_utils_module._import_flash_attn_varlen.cache_clear()
+
+
+@pytest.mark.parametrize("flash_attn_installed", [False, True])
+def test_flash_attention_varlen_device_lookup_compiles_into_one_graph(monkeypatch, flash_attn_installed):
+    """Check that torch.compile traces the provider lookup that compiled packed layers call,
+    ``_get_flash_attention_varlen_for_device``, into one graph, with flash-attn unimportable or installed."""
+    if not flash_attn_installed:
+        _skip_without_aten_flash_attention()
+    monkeypatch.setattr(torch.version, "cuda", "12.8")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    monkeypatch.setattr(transformer_encoder_utils_module, "_FLASH_ATTN_INSTALLED", flash_attn_installed)
+    monkeypatch.setitem(sys.modules, "flash_attn", _make_fake_flash_attn_module() if flash_attn_installed else None)
+    expected_provider = (
+        _fail_on_flash_attn_varlen_call
+        if flash_attn_installed
+        else transformer_encoder_utils_module._run_torch_flash_attention_varlen
+    )
+    device = torch.device("cuda:0")
+    providers = []
+
+    def add_provider_flag(x):
+        provider = transformer_encoder_utils_module._get_flash_attention_varlen_for_device(device)
+        providers.append(provider)
+        return x + (provider is not None)
+
+    _clear_flash_attention_caches()
+    torch._dynamo.reset()
+    try:
+        torch.testing.assert_close(torch.compile(add_provider_flag, fullgraph=True)(torch.zeros(1)), torch.ones(1))
+    finally:
+        torch._dynamo.reset()
+        _clear_flash_attention_caches()
+    assert providers == [expected_provider]
 
 
 def test_sequence_packed_adds_no_state_dict_keys_and_loads_strictly():
@@ -653,8 +722,112 @@ def test_packed_slot_layout_slots_and_round_trip():
         packed_slot_layout(packed, alignment=0)
 
 
+def test_packed_encoder_activations_carry_host_lengths():
+    """Check that pack_encoder_output keeps the host copy of the lengths it validated, and the metadata-preserving
+    methods keep it."""
+    packed = pack_encoder_output(torch.randn(2, 4, 3), torch.tensor([4, 2]))
+
+    assert packed.host_lengths.device.type == "cpu" and torch.equal(packed.host_lengths, packed.lengths)
+    assert packed.with_data(torch.randn(6, 5)).host_lengths is packed.host_lengths
+    assert packed.detach().host_lengths is packed.host_lengths
+    assert packed.cpu().host_lengths is packed.host_lengths
+    leaves, _ = torch.utils._pytree.tree_flatten(packed)
+    assert any(leaf is packed.host_lengths for leaf in leaves)
+
+
+def test_public_constructor_validates_host_lengths():
+    data, lengths = torch.randn(6, 3), torch.tensor([4, 2])
+    cu_seqlens = lengths_to_cu_seqlens(lengths)
+
+    packed = PackedEncoderActivations(data, lengths, cu_seqlens, 4, host_lengths=lengths.clone())
+    assert torch.equal(packed.host_lengths, lengths)
+    with pytest.raises(ValueError, match="host_lengths must equal lengths"):
+        PackedEncoderActivations(data, lengths, cu_seqlens, 4, host_lengths=torch.tensor([3, 3]))
+    with pytest.raises(ValueError, match="1D int64 CPU tensor"):
+        PackedEncoderActivations(data, lengths, cu_seqlens, 4, host_lengths=lengths.to(torch.int32))
+
+
+@pytest.mark.parametrize("alignment, gap", [(1, 0), (4, 2), (8, 8)])
+def test_packed_slot_layout_sizes_from_host_lengths(alignment, gap):
+    """Check that host lengths give the slot layout of the device lengths without a device read."""
+    with_host_lengths = pack_encoder_output(torch.randn(3, 7, 2), torch.tensor([7, 0, 3]))
+    without_host_lengths = PackedEncoderActivations.from_validated(
+        with_host_lengths.data, with_host_lengths.lengths, with_host_lengths.cu_seqlens, with_host_lengths.max_seqlen
+    )
+
+    expected = packed_slot_layout(without_host_lengths, alignment=alignment, gap=gap)
+    actual = packed_slot_layout(with_host_lengths, alignment=alignment, gap=gap)
+
+    assert expected.host_slot_lengths is None
+    assert actual.total_slots == expected.total_slots
+    assert torch.equal(actual.host_slot_lengths, expected.slot_lengths)
+    for name in ("slot_offsets", "slot_lengths", "token_slots"):
+        assert torch.equal(getattr(actual, name), getattr(expected, name)), name
+
+
+def test_unpack_encoder_output_values_and_gradient():
+    """Check that valid frames land at their rows, the padding takes the padding value and the gradient flows back."""
+    padded = torch.randn(3, 5, 2)
+    lengths = torch.tensor([5, 0, 2])
+    packed = pack_encoder_output(padded, lengths)
+    data = packed.data.clone().requires_grad_()
+    mask = torch.arange(6)[None, :] < lengths[:, None]
+
+    output = unpack_encoder_output(
+        PackedEncoderActivations(data, packed.lengths, packed.cu_seqlens, 5, padding_value=-1.0), total_length=6
+    )
+
+    expected = torch.full((3, 6, 2), -1.0)
+    expected[:, :5][mask[:, :5]] = padded[mask[:, :5]]
+    assert torch.equal(output, expected)
+    weights = torch.randn(3, 6, 2)
+    (output * weights).sum().backward()
+    assert torch.equal(data.grad, weights[mask])
+
+
 def test_packed_encoder_output_detach_and_cpu_keep_metadata():
     data = torch.randn(3, 2, requires_grad=True)
     packed = pack_encoder_output(data.unsqueeze(0), torch.tensor([3]))
     detached = packed.detach().cpu()
     assert not detached.data.requires_grad and detached.lengths.tolist() == [3] and detached.max_seqlen == 3
+
+
+def _skip_without_aten_flash_attention():
+    """Skip the test when PyTorch has no ATen FlashAttention operator."""
+    if getattr(torch.ops.aten, "_flash_attention_forward", None) is None:
+        pytest.skip("PyTorch build does not expose the ATen FlashAttention operator")
+
+
+def _clear_flash_attention_caches():
+    """Clear the cached device probe and the cached flash-attn import."""
+    transformer_encoder_utils_module._get_flash_attention_varlen_for_device.cache_clear()
+    transformer_encoder_utils_module._import_flash_attn_varlen.cache_clear()
+
+
+def _fail_on_import():
+    """Stand in for the flash-attn import in tests where it must not happen."""
+    raise AssertionError("flash-attn was imported")
+
+
+def _make_fake_flash_attn_module():
+    """Return a module that stands in for an installed flash-attn."""
+    module = types.ModuleType("flash_attn")
+    module.flash_attn_varlen_func = _fail_on_flash_attn_varlen_call
+    return module
+
+
+def _fail_on_flash_attn_varlen_call(*args, **kwargs):
+    """Stand in for flash_attn.flash_attn_varlen_func, which the lookup returns without calling."""
+    raise AssertionError("not called")
+
+
+def _make_import_raising(import_error):
+    """Return an ``__import__`` that raises ``import_error`` for flash_attn and imports everything else."""
+    original_import = builtins.__import__
+
+    def import_broken_flash_attn(name, *args, **kwargs):
+        if name == "flash_attn":
+            raise import_error("undefined symbol")
+        return original_import(name, *args, **kwargs)
+
+    return import_broken_flash_attn
