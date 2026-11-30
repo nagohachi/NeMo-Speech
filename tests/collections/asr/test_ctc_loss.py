@@ -24,6 +24,34 @@ from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 CUDA_TRITON_AVAILABLE = TRITON_AVAILABLE and torch.cuda.is_available()
 
 
+class TestCTCLossReduction:
+    """The reductions of `CTCLoss` that it applies itself (`mean_batch`, `mean_volume`)."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("packed", [False, True], ids=["padded", "packed"])
+    def test_mean_volume_of_a_batch_without_target_tokens_is_the_summed_loss(self, packed):
+        """Check that mean_volume divides by at least one target token: a batch whose targets are all empty gets
+        the summed loss (the probability of all blanks) and finite gradients instead of NaN."""
+        torch.manual_seed(3)
+        lengths = torch.tensor([6, 4])
+        logits = torch.randn(2, 6, 5, dtype=torch.float64, requires_grad=True)
+        targets = torch.zeros(2, 0, dtype=torch.long)
+        target_lengths = torch.tensor([0, 0])
+        criterion = CTCLoss(num_classes=4, reduction="mean_volume")
+        log_probs = logits.log_softmax(-1)
+        if packed:
+            loss = criterion.forward_packed(pack_encoder_output(log_probs, lengths), targets, target_lengths)
+        else:
+            loss = criterion(
+                log_probs=log_probs, targets=targets, input_lengths=lengths, target_lengths=target_lengths
+            )
+        blank_log_probs = log_probs.detach()[..., 4]
+        expected = -sum(blank_log_probs[i, :n].sum() for i, n in enumerate(lengths.tolist()))
+        torch.testing.assert_close(loss.detach(), expected)
+        loss.backward()
+        assert torch.isfinite(logits.grad).all()
+
+
 class TestPackedCTCLoss:
     """`forward_packed` against `forward`: loss and gradient parity, edge cases and input checks."""
 
@@ -216,6 +244,33 @@ class TestPackedCTCLossKernel:
         # both kernels form the posteriors from alpha + beta + nll in float32, which at magnitude 1e3 carries 1e-4
         criterion = CTCLoss(num_classes=1026, reduction="mean_batch")
         self._compare(criterion, logits, lengths, targets, target_lengths, atol=1e-4, rtol=1e-4)
+
+    @pytest.mark.unit
+    def test_without_length_check(self):
+        """Check that check_lengths=False reads nothing back and sizes the states by the targets width:
+        the same loss and gradient, with more states than the longest target needs."""
+        torch.manual_seed(17)
+        lengths = torch.tensor([9, 7, 4], device="cuda")
+        targets = torch.zeros(3, 9, dtype=torch.long, device="cuda")
+        targets[:, :3] = torch.tensor([[1, 2, 1], [2, 2, 0], [1, 0, 0]], device="cuda")
+        target_lengths = torch.tensor([3, 2, 1], device="cuda")
+        log_probs = pack_encoder_output(torch.randn(3, 9, 4, device="cuda").log_softmax(-1), lengths)
+        criterion = CTCLoss(num_classes=3, reduction="none")
+        # the gradients are taken at the packed data: the boolean gather of pack_encoder_output reads the device
+        checked_data = log_probs.data.clone().requires_grad_()
+        checked = criterion.forward_packed(log_probs.with_data(checked_data), targets, target_lengths)
+        checked.sum().backward()
+        unchecked_data = log_probs.data.clone().requires_grad_()
+        unchecked_input = log_probs.with_data(unchecked_data)
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            unchecked = criterion.forward_packed(unchecked_input, targets, target_lengths, check_lengths=False)
+            unchecked.sum().backward()
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        torch.testing.assert_close(unchecked, checked)
+        torch.testing.assert_close(unchecked_data.grad, checked_data.grad)
 
     @pytest.mark.unit
     def test_float32_under_autocast(self):
