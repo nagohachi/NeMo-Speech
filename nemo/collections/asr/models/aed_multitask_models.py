@@ -1729,6 +1729,12 @@ def _check_packed_training_modules(
             f"train_ds.pack_sequences: the encoder {type(encoder).__name__} has no forward_sequence_packed; "
             "the packed training step needs an encoder with a sequence-packed forward, such as ConformerEncoder."
         )
+    if ctc_decoder is not None and not hasattr(ctc_decoder, "forward_packed"):
+        raise ValueError(
+            f"train_ds.pack_sequences: the CTC head {type(ctc_decoder).__name__} of aux_ctc.decoder has no "
+            "forward_packed; the packed training step needs a CTC head with a sequence-packed forward, such as "
+            "ConvASRDecoder."
+        )
     if ctc_decoder is not None and ctc_decoder.is_adapter_available():
         raise ValueError(
             "train_ds.pack_sequences: the CTC head of aux_ctc has adapters, which its sequence-packed forward does "

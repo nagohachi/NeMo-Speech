@@ -42,7 +42,7 @@ from nemo.collections.common.parts.adapter_modules import LinearAdapterConfig
 from nemo.collections.common.prompts.canary import CanaryPromptFormatter
 
 # the AED model fixture of the padded tests
-from tests.collections.asr.test_aed_aux_ctc import make_asr_model_ctc, make_cuts  # noqa: F401
+from tests.collections.asr.test_aed_aux_ctc import CTC_DECODER_CONFIG, make_asr_model_ctc, make_cuts  # noqa: F401
 from tests.collections.asr.test_asr_multitask_model_bpe import asr_model  # noqa: F401
 
 
@@ -291,7 +291,7 @@ def make_asr_model_packed_recipe(asr_model):
             "freq_width": 27,
             "time_width": 0.05,
         }
-        cfg.aux_ctc = {"ctc_loss_weight": 0.3, "ctc_reduction": "mean_volume"}
+        cfg.aux_ctc = {"ctc_loss_weight": 0.3, "ctc_reduction": "mean_volume", "decoder": CTC_DECODER_CONFIG}
         cfg.use_loss_mask_for_prompt = True
     model = EncDecMultiTaskModel(cfg=cfg)
     model.configure_optimizers()
@@ -462,6 +462,14 @@ def test_packed_training_refuses_an_encoder_without_a_packed_forward(asr_model, 
     monkeypatch.setattr(asr_model, "encoder", torch.nn.Linear(2, 2))
     with pytest.raises(ValueError, match="forward_sequence_packed"):
         asr_model.setup_training_data(OmegaConf.create({"use_lhotse": True, "pack_sequences": True}))
+
+
+@pytest.mark.unit
+def test_packed_training_refuses_a_ctc_head_without_a_packed_forward(asr_model_ctc, monkeypatch):
+    """Check that setup refuses an aux_ctc.decoder without forward_packed, which the packed CTC loss calls."""
+    monkeypatch.setattr(asr_model_ctc, "ctc_decoder", torch.nn.Linear(2, 2))
+    with pytest.raises(ValueError, match="CTC head Linear of aux_ctc.decoder has no forward_packed"):
+        asr_model_ctc.setup_training_data(OmegaConf.create({"use_lhotse": True, "pack_sequences": True}))
 
 
 @pytest.mark.unit
