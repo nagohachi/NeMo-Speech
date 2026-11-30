@@ -657,13 +657,15 @@ def _should_run_packed_depthwise_kernel(
     rows.
 
     The kernel covers the depthwise convolution the module builds (``CausalConv1D``, stride 1, no dilation,
-    zero padding) on CUDA; other cases take the gapped-slot form. ``use_triton`` has the meaning of the encoder's
+    zero padding) on CUDA in float32, bfloat16 or float16; other cases take the gapped-slot form, also float64,
+    which the kernel's float32 accumulation would round. ``use_triton`` has the meaning of the encoder's
     option of that name: None uses the kernel when Triton is installed, False never, True even without Triton,
     which then raises ``ModuleNotFoundError`` at the launch.
     """
     return (
         (TRITON_AVAILABLE if use_triton is None else use_triton)
         and x.is_cuda
+        and x.dtype in (torch.float32, torch.bfloat16, torch.float16)
         and isinstance(conv_module, CausalConv1D)
         and conv_module.groups == conv_module.in_channels == conv_module.out_channels
         and conv_module.stride == (1,)

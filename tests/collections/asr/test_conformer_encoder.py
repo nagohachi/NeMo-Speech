@@ -632,16 +632,21 @@ class TestPackedConformerConvolution:
     @pytest.mark.unit
     def test_packed_row_kernel_runs_only_the_depthwise_convolution_it_covers(self, monkeypatch):
         """Check the choice of the packed row kernel: a CausalConv1D depthwise convolution of the module on CUDA
-        with Triton; the CPU, a missing Triton, use_triton=False, another convolution class, a stride, a dilation, the
-        groups or the padding of a different convolution take the gapped form; use_triton=True asks for the kernel
-        even without Triton. A stand-in tensor carries ``is_cuda``, so the check runs without a GPU."""
+        with Triton in float32, bfloat16 or float16; the CPU, float64, a missing Triton, use_triton=False, another
+        convolution class, a stride, a dilation, the groups or the padding of a different convolution take the gapped
+        form; use_triton=True asks for the kernel even without Triton. A stand-in tensor carries ``is_cuda`` and
+        ``dtype``, so the check runs without a GPU."""
         monkeypatch.setattr(conformer_modules_module, "TRITON_AVAILABLE", True)
-        cuda_x, cpu_x = SimpleNamespace(is_cuda=True), torch.zeros(1)
+        cuda_x, cpu_x = SimpleNamespace(is_cuda=True, dtype=torch.float32), torch.zeros(1)
+        cuda_float64_x = SimpleNamespace(is_cuda=True, dtype=torch.float64)
         runs_kernel = conformer_modules_module._should_run_packed_depthwise_kernel
         depthwise = ConformerConvolution(d_model=8, kernel_size=9).depthwise_conv
         causal_depthwise = ConformerConvolution(d_model=8, kernel_size=5, conv_context_size="causal").depthwise_conv
         assert runs_kernel(depthwise, cuda_x) and runs_kernel(causal_depthwise, cuda_x)
         assert not runs_kernel(depthwise, cpu_x)
+        assert not runs_kernel(depthwise, cuda_float64_x)
+        for dtype in (torch.bfloat16, torch.float16):
+            assert runs_kernel(depthwise, SimpleNamespace(is_cuda=True, dtype=dtype)), dtype
         for conv in (
             torch.nn.Conv1d(8, 8, 9, padding=4, groups=8),
             CausalConv1D(8, 8, 9, stride=2, padding=None, groups=8),
@@ -665,7 +670,9 @@ class TestPackedConformerConvolution:
         monkeypatch.setattr(
             conformer_modules_module,
             "_should_run_packed_depthwise_kernel",
-            lambda conv_module, x, **kwargs: check(conv_module, SimpleNamespace(is_cuda=True), **kwargs),
+            lambda conv_module, x, **kwargs: check(
+                conv_module, SimpleNamespace(is_cuda=True, dtype=x.dtype), **kwargs
+            ),
         )
         module = ConformerConvolution(d_model=6, kernel_size=5).eval()
         packed = pack_encoder_output(torch.randn(2, 7, 6), torch.tensor([7, 3]))
