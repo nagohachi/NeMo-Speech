@@ -882,8 +882,11 @@ The same ``use_triton`` switches the Triton kernel of the depthwise convolution 
 modules when the encoder runs ``forward_sequence_packed`` (sequence-packed training). That kernel convolves the frame
 rows of the packed batch; without it, the packed forward scatters the frames into padded slots for PyTorch's
 convolution. It covers the depthwise convolution the module builds (``CausalConv1D``, stride 1, no dilation) on CUDA
-inputs in float32, bfloat16 or float16; float64 inputs take the PyTorch form. It accumulates in float32 and keeps the weight in float32 under autocast, so in bfloat16 or float16 its
-rounding differs slightly from the PyTorch form; ``use_triton: false`` returns to that form.
+inputs in float32, bfloat16 or float16. CPU and float64 inputs take the PyTorch form, also with ``use_triton: true``;
+asking for ``use_triton: true`` with a convolution module the kernel does not cover logs a warning at construction
+and takes the PyTorch form for it. The kernel accumulates in float32 and keeps the weight in float32 under autocast,
+so in bfloat16 or float16 its rounding differs slightly from the PyTorch form; ``use_triton: false`` returns to that
+form.
 
 
 Per-Stage Time Strides in Convolutional Subsampling

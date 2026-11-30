@@ -568,6 +568,11 @@ class ConformerConvolution(nn.Module):
         x = self.activation(x)
         return self._apply_pointwise(x, self.pointwise_conv2)
 
+    def supports_packed_depthwise_kernel(self) -> bool:
+        """Check whether ``forward_packed`` can run the depthwise convolution with the Triton kernel of packed rows
+        (on CUDA, in float32, bfloat16 or float16); otherwise it takes the gapped-slot form."""
+        return _is_covered_by_packed_depthwise_kernel(self.depthwise_conv)
+
     def sequence_packed_unsupported_reason(self) -> str | None:
         """Why ``forward_packed`` cannot run this module, or None when it can."""
         if self.norm_type == 'instance_norm' or self.norm_type.startswith('group_norm'):
@@ -666,7 +671,15 @@ def _should_run_packed_depthwise_kernel(
         (TRITON_AVAILABLE if use_triton is None else use_triton)
         and x.is_cuda
         and x.dtype in (torch.float32, torch.bfloat16, torch.float16)
-        and isinstance(conv_module, CausalConv1D)
+        and _is_covered_by_packed_depthwise_kernel(conv_module)
+    )
+
+
+def _is_covered_by_packed_depthwise_kernel(conv_module: nn.Module) -> bool:
+    """Check whether the Triton kernel of packed rows computes ``conv_module``: a ``CausalConv1D`` depthwise
+    convolution with stride 1, no dilation and zero padding of ``kernel_size - 1`` frames in all."""
+    return (
+        isinstance(conv_module, CausalConv1D)
         and conv_module.groups == conv_module.in_channels == conv_module.out_channels
         and conv_module.stride == (1,)
         and conv_module.dilation == (1,)

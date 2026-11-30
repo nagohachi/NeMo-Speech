@@ -31,6 +31,7 @@ from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
 from torch.nn.parallel import DistributedDataParallel
 
 from nemo.collections.asr.models import EncDecCTCModel
+from nemo.collections.asr.modules import conformer_encoder as conformer_encoder_module
 from nemo.collections.asr.modules import transformer_encoder_utils
 from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
 from nemo.collections.asr.parts.packed_sequence import (
@@ -681,6 +682,25 @@ class TestPackedConformerConvolution:
         module.use_triton = True
         with pytest.raises(ModuleNotFoundError, match="Triton is not installed"):
             module.forward_packed(packed.data, layout)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("use_triton", [None, False, True])
+    def test_encoder_warns_when_use_triton_asks_for_a_conv_module_the_kernel_does_not_cover(
+        self, monkeypatch, use_triton
+    ):
+        """Check that use_triton=True with a conv module whose depthwise convolution the packed row kernel does not
+        cover (a plain Conv1d here) logs a warning at construction, as the subsampling kernels do, and that the
+        modules the encoder builds by default and the other use_triton values log none."""
+        warnings = []
+        monkeypatch.setattr(
+            conformer_encoder_module.logging, "warning", lambda msg, *args, **kwargs: warnings.append(str(msg))
+        )
+        ConformerEncoder(feat_in=10, n_layers=2, d_model=8, use_triton=use_triton)
+        assert not any("packed depthwise" in message for message in warnings)
+        ConformerEncoder(
+            feat_in=10, n_layers=2, d_model=8, use_triton=use_triton, conv=_ConformerConvolutionWithPlainDepthwise
+        )
+        assert any("packed depthwise" in message for message in warnings) == (use_triton is True)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("use_triton", [None, False, True])
@@ -2029,3 +2049,15 @@ def _calc_ddp_gradients(*, device, rank, self_attention_model, compile_packed_la
         weights = torch.randn(out.shape, generator=torch.Generator().manual_seed(3)).to(device)
         (out.float() * weights).sum().backward()
     return {name: p.grad.clone() for name, p in encoder.named_parameters() if p.grad is not None}
+
+
+class _ConformerConvolutionWithPlainDepthwise(ConformerConvolution):
+    """A conv module whose depthwise convolution is a plain Conv1d, which the packed row kernel does not cover."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        channels = self.depthwise_conv.in_channels
+        kernel_size = self.depthwise_conv.kernel_size[0]
+        self.depthwise_conv = torch.nn.Conv1d(
+            channels, channels, kernel_size, padding=(kernel_size - 1) // 2, groups=channels
+        )

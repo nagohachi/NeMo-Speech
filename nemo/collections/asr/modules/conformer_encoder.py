@@ -592,10 +592,15 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 norm=norm,
             )
             self.layers.append(layer)
-        for layer in self.layers:
-            if isinstance(layer.conv, ConformerConvolution):
-                # one switch for the Triton kernels of the encoder: the subsampling and the packed depthwise conv
-                layer.conv.use_triton = use_triton
+        conv_modules = [layer.conv for layer in self.layers if isinstance(layer.conv, ConformerConvolution)]
+        for conv_module in conv_modules:
+            # one switch for the Triton kernels of the encoder: the subsampling and the packed depthwise conv
+            conv_module.use_triton = use_triton
+        if use_triton and not all(conv_module.supports_packed_depthwise_kernel() for conv_module in conv_modules):
+            logging.warning(
+                "use_triton=True was requested, but the packed depthwise convolution kernel only covers CausalConv1D "
+                "depthwise convolutions with stride 1 and no dilation, falling back to PyTorch for the others."
+            )
         if self.layers and conv is not None:
             # the conv block decides the kernel and the context, whatever its form; the streaming caches follow
             # the module it built
