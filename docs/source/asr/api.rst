@@ -53,15 +53,18 @@ Model Classes
 Auxiliary CTC loss of EncDecMultiTaskModel
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-``model.aux_ctc`` adds a ``ConvASRDecoder`` on the encoder output of ``EncDecMultiTaskModel`` and trains with
+``model.aux_ctc`` adds a CTC head on the encoder output of ``EncDecMultiTaskModel`` and trains with
 ``(1 - ctc_loss_weight) * attention loss + ctc_loss_weight * CTC loss``.
 The CTC targets are the transcript tokens without the prompt; the Canary prompt formats already leave the end-of-text token out of them.
+The section has the schema and the defaults of the ``aux_ctc`` section of the hybrid RNNT-CTC models
+(``EncDecHybridRNNTCTCModel``), so that a weight or a reduction means the same in both:
 
-* ``ctc_loss_weight`` (default ``0.0``, no CTC loss): a number from 0 up to but not including 1; at 1 the attention decoder would get no loss and not train.
-* ``ctc_reduction`` (default ``mean_volume``): ``mean_volume`` divides the CTC loss by the number of target tokens (at least 1, so that a batch of empty transcripts stays finite), a per-token loss like the attention cross-entropy; ``mean_batch``, ``mean`` and ``sum`` are the reductions of ``CTCLoss``.
-* ``zero_infinity`` (default ``false``): a transcript with more tokens than its utterance has encoder frames makes the CTC loss infinite; ``true`` sets the loss of such an utterance and its gradients to zero instead, so that it trains on the attention loss alone.
+* ``decoder``: the config of the CTC head, e.g. a ``ConvASRDecoder``. ``feat_in: null`` takes the encoder output size and ``num_classes: -1`` the classes of the tokenizer (the blank is one more); both are written back to the config.
+* ``ctc_loss_weight`` (default ``0.5``): a number between 0 and 1, both excluded; at 0 nothing would train the CTC head, at 1 the attention decoder would get no loss.
+* ``ctc_reduction`` (default ``mean_batch``): a reduction of ``CTCLoss``. ``mean_volume`` divides the CTC loss by the number of target tokens (at least 1, so that a batch of empty transcripts stays finite), a per-token loss like the attention cross-entropy.
+* ``zero_infinity`` (default ``true``, the fixed value of the hybrid models): a transcript with more tokens than its utterance has encoder frames gets a zero CTC loss and gradient, so that it trains on the attention loss alone; ``false`` makes the loss infinite instead.
 
-``ctc_reduction`` and ``zero_infinity`` require a positive ``ctc_loss_weight``.
+``decoding`` and ``use_cer``, which configure the CTC decoding of the hybrid models' validation, raise ``ValueError``.
 
 The CTC head serves only as this auxiliary training loss: validation and inference (``transcribe``) use the attention decoder alone,
 so ``val_loss`` is the attention loss, comparable with the logged ``train_attn_loss`` rather than with the mixed ``train_loss``.

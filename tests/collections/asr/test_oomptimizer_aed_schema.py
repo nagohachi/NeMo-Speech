@@ -26,6 +26,8 @@ from omegaconf import open_dict
 
 from nemo.collections.asr.models.aed_multitask_models import EncDecMultiTaskModel
 
+from tests.collections.asr.test_aed_aux_ctc import CTC_DECODER_CONFIG
+
 # the AED model fixture that the other AED tests share
 from tests.collections.asr.test_asr_multitask_model_bpe import asr_model  # noqa: F401
 
@@ -96,7 +98,7 @@ def test_aed_oomptimizer_batch_trains_with_aux_ctc(asr_model, oomptimizer):
     """Check that the schema generates the transcripts as labels, which the auxiliary CTC loss reads."""
     cfg = asr_model.cfg.copy()
     with open_dict(cfg):
-        cfg.aux_ctc = {"ctc_loss_weight": 0.3}
+        cfg.aux_ctc = {"ctc_loss_weight": 0.3, "decoder": CTC_DECODER_CONFIG}
     model = EncDecMultiTaskModel(cfg=cfg)
     model.configure_optimizers()
     model.metric.eval = lambda **kwargs: {}

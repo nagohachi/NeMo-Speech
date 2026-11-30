@@ -16,13 +16,14 @@
 """The auxiliary CTC loss of the AED model (``model.aux_ctc``) in its padded training step."""
 
 import math
+from pathlib import Path
 
 import pytest
 import torch
 from lhotse import CutSet, SupervisionSegment
 from lhotse.testing.dummies import dummy_cut
 from lhotse.utils import fastcopy
-from omegaconf import open_dict
+from omegaconf import OmegaConf, open_dict
 
 from nemo.collections.asr.data.audio_to_text_lhotse_prompted import PromptedAudioToTextLhotseDataset
 from nemo.collections.asr.models.aed_multitask_models import EncDecMultiTaskModel
@@ -30,6 +31,18 @@ from nemo.collections.common.prompts.canary import CanaryPromptFormatter
 
 # the AED model fixture of the padded tests
 from tests.collections.asr.test_asr_multitask_model_bpe import asr_model  # noqa: F401
+
+# the CTC head section of the hybrid RNNT-CTC configs, which aux_ctc takes as it is
+CTC_DECODER_CONFIG = {
+    "_target_": "nemo.collections.asr.modules.ConvASRDecoder",
+    "feat_in": None,
+    "num_classes": -1,
+    "vocabulary": [],
+}
+HYBRID_CONFIG_PATH = (
+    Path(__file__).parents[3]
+    / "examples/asr/conf/fastconformer/hybrid_transducer_ctc/fastconformer_hybrid_transducer_ctc_bpe.yaml"
+)
 
 
 @pytest.fixture(name="cuts")
@@ -62,7 +75,7 @@ def make_asr_model_ctc(asr_model):
     """Build the AED model of the padded tests with an auxiliary CTC loss."""
     cfg = asr_model.cfg.copy()
     with open_dict(cfg):
-        cfg.aux_ctc = {"ctc_loss_weight": 0.3}
+        cfg.aux_ctc = {"ctc_loss_weight": 0.3, "decoder": CTC_DECODER_CONFIG}
     model = EncDecMultiTaskModel(cfg=cfg)
     model.configure_optimizers()
     model.metric.eval = lambda **kwargs: {}
@@ -114,12 +127,14 @@ def test_padded_training_step_mixes_attention_and_ctc_losses(asr_model_ctc, cuts
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("zero_infinity", [False, True])
+@pytest.mark.parametrize("zero_infinity", [None, False])
 def test_training_loss_with_a_transcript_too_long_for_its_frames(asr_model, cuts, zero_infinity):
-    """Check, through training_step, that a transcript with more tokens than its utterance has encoder frames makes
-    the loss infinite by default, so the utterance is not dropped from the CTC term silently, and that
-    aux_ctc.zero_infinity: true zeroes its CTC loss so that the training loss stays finite."""
-    aux_ctc_config = {"ctc_loss_weight": 0.3} | ({"zero_infinity": True} if zero_infinity else {})
+    """Check, through training_step, that a transcript with more tokens than its utterance has encoder frames gets
+    a zero CTC loss by default, as in the hybrid RNNT-CTC models, so that the training loss stays finite, and that
+    aux_ctc.zero_infinity: false makes the loss infinite instead."""
+    aux_ctc_config = {"ctc_loss_weight": 0.3, "decoder": CTC_DECODER_CONFIG}
+    if zero_infinity is not None:
+        aux_ctc_config["zero_infinity"] = zero_infinity
     cfg = asr_model.cfg.copy()
     with open_dict(cfg):
         cfg.aux_ctc = aux_ctc_config
@@ -138,7 +153,7 @@ def test_training_loss_with_a_transcript_too_long_for_its_frames(asr_model, cuts
         )
         loss = model.training_step(batch, batch_nb=0)["loss"]
     assert batch.transcript_lens[0] > encoded_len[0]  # more tokens than frames
-    assert bool(torch.isfinite(loss)) == zero_infinity
+    assert bool(torch.isfinite(loss)) == (zero_infinity is None)
 
 
 @pytest.mark.unit
@@ -155,7 +170,8 @@ def test_change_vocabulary_rebuilds_the_ctc_head(asr_model_ctc):
     vocab_size = 8 * math.ceil(asr_model_ctc.tokenizer.vocab_size / 8)
     assert asr_model_ctc.ctc_decoder.num_classes_with_blank == vocab_size + 1 != old_classes
     assert asr_model_ctc.ctc_loss.blank == vocab_size
-    assert asr_model_ctc.ctc_loss.config_reduction == "mean_volume"
+    assert asr_model_ctc.ctc_loss.config_reduction == "mean_batch"
+    assert asr_model_ctc.cfg.aux_ctc.decoder.num_classes == vocab_size
 
 
 @pytest.mark.unit
@@ -182,12 +198,36 @@ def test_model_without_aux_ctc_has_no_ctc_head(asr_model):
 
 
 @pytest.mark.unit
-def test_aux_ctc_refuses_keys_it_does_not_read(asr_model):
-    """Check that an aux_ctc key that the model does not read, such as a decoder config, raises at construction."""
+def test_aux_ctc_takes_the_section_of_a_hybrid_config(asr_model):
+    """Check that the aux_ctc section of a hybrid RNNT-CTC config, without the CTC decoding of its validation, builds
+    the CTC head with the hybrid defaults: the decoder gets the encoder output size and the tokenizer's classes,
+    written back to the config, and the loss is reduced by mean_batch with zero_infinity."""
+    hybrid_aux_ctc = OmegaConf.load(HYBRID_CONFIG_PATH).model.aux_ctc
+    with open_dict(hybrid_aux_ctc):
+        del hybrid_aux_ctc.decoding, hybrid_aux_ctc.use_cer, hybrid_aux_ctc.ctc_reduction
     cfg = asr_model.cfg.copy()
     with open_dict(cfg):
-        cfg.aux_ctc = {"ctc_loss_weight": 0.3, "decoder": {"feat_in": 128}}
-    with pytest.raises(ValueError, match="decoder"):
+        cfg.aux_ctc = hybrid_aux_ctc
+    model = EncDecMultiTaskModel(cfg=cfg)
+
+    vocab_size = 8 * math.ceil(model.tokenizer.vocab_size / 8)
+    assert model.ctc_loss_weight == hybrid_aux_ctc.ctc_loss_weight
+    assert model.ctc_decoder.num_classes_with_blank == vocab_size + 1
+    assert model.cfg.aux_ctc.decoder.feat_in == model.encoder._feat_out
+    assert model.cfg.aux_ctc.decoder.num_classes == vocab_size
+    assert model.ctc_loss.config_reduction == "mean_batch" and model.ctc_loss.zero_infinity
+    cfg.aux_ctc = {"decoder": CTC_DECODER_CONFIG}
+    assert EncDecMultiTaskModel(cfg=cfg).ctc_loss_weight == 0.5
+
+
+@pytest.mark.unit
+def test_aux_ctc_refuses_the_ctc_decoding_of_a_hybrid_config(asr_model):
+    """Check that the CTC decoding keys of a hybrid aux_ctc section, which configure a validation that the AED model
+    does not run, raise at construction instead of being ignored."""
+    cfg = asr_model.cfg.copy()
+    with open_dict(cfg):
+        cfg.aux_ctc = OmegaConf.load(HYBRID_CONFIG_PATH).model.aux_ctc
+    with pytest.raises(ValueError, match=r"\['decoding', 'use_cer'\].*attention decoder only"):
         EncDecMultiTaskModel(cfg=cfg)
 
 
@@ -195,14 +235,28 @@ def test_aux_ctc_refuses_keys_it_does_not_read(asr_model):
 @pytest.mark.parametrize(
     "aux_ctc_config,message",
     [
-        ({"ctc_loss_weight": -0.1}, "up to but not including 1"),
-        ({"ctc_loss_weight": 1.5}, "up to but not including 1"),
-        ({"ctc_loss_weight": 1.0}, "up to but not including 1"),
-        ({"ctc_loss_weight": None}, "up to but not including 1"),
-        ({"ctc_reduction": "mean_batch"}, "apply only with ctc_loss_weight > 0"),
-        ({"ctc_loss_weight": 0.0, "zero_infinity": True}, "apply only with ctc_loss_weight > 0"),
-        ({"ctc_loss_weight": 0.3, "ctc_reduction": "none"}, "ctc_reduction must be one of"),
-        ({"ctc_loss_weight": 0.3, "zero_infinity": "yes"}, "zero_infinity must be a bool"),
+        ({"ctc_loss_weight": 0.3}, "aux_ctc.decoder must be the config of the CTC head"),
+        ({"ctc_loss_weight": 0.3, "decoder": CTC_DECODER_CONFIG, "blank": 0}, "does not read: \\['blank'\\]"),
+        ({"ctc_loss_weight": -0.1, "decoder": CTC_DECODER_CONFIG}, "between 0 and 1, both excluded"),
+        ({"ctc_loss_weight": 0.0, "decoder": CTC_DECODER_CONFIG}, "between 0 and 1, both excluded"),
+        ({"ctc_loss_weight": 1.0, "decoder": CTC_DECODER_CONFIG}, "between 0 and 1, both excluded"),
+        ({"ctc_loss_weight": None, "decoder": CTC_DECODER_CONFIG}, "between 0 and 1, both excluded"),
+        ({"decoder": CTC_DECODER_CONFIG, "ctc_reduction": "none"}, "ctc_reduction must be one of"),
+        ({"decoder": CTC_DECODER_CONFIG, "zero_infinity": "yes"}, "zero_infinity must be a bool"),
+        ({"decoder": CTC_DECODER_CONFIG | {"num_classes": 5}}, "num_classes is 5"),
+        ({"decoder": CTC_DECODER_CONFIG | {"vocabulary": ["a", "b"]}}, "vocabulary has 2 entries"),
+    ],
+    ids=[
+        "no_decoder",
+        "unknown_key",
+        "negative_weight",
+        "zero_weight",
+        "weight_one",
+        "weight_none",
+        "unknown_reduction",
+        "zero_infinity_not_bool",
+        "num_classes_of_another_vocabulary",
+        "vocabulary_of_another_size",
     ],
 )
 def test_aux_ctc_rejects_values_it_cannot_apply(asr_model, aux_ctc_config, message):

@@ -33,7 +33,6 @@ from nemo.collections.asr.data.audio_to_text_lhotse_prompted import (
 from nemo.collections.asr.losses.ctc import CTCLoss
 from nemo.collections.asr.metrics import MultiTaskMetric
 from nemo.collections.asr.models.asr_model import ASRModel, ExportableEncDecModel
-from nemo.collections.asr.modules.conv_asr import ConvASRDecoder
 from nemo.collections.asr.parts.mixins import ASRBPEMixin, ASRModuleMixin, ASRTranscriptionMixin
 from nemo.collections.asr.parts.mixins.transcription import (
     GenericTranscriptionType,
@@ -229,14 +228,14 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
 
         self.loss = EncDecMultiTaskModel.from_config_dict(self.cfg.loss)
 
-        # Optional auxiliary CTC loss on the encoder output (hybrid CTC/attention training):
-        # the training loss becomes (1 - ctc_loss_weight) * attention loss + ctc_loss_weight * CTC loss.
+        # Optional auxiliary CTC loss on the encoder output (hybrid CTC/attention training), configured as the
+        # aux_ctc section of the hybrid RNNT-CTC models: the training loss becomes
+        # (1 - ctc_loss_weight) * attention loss + ctc_loss_weight * CTC loss.
         # The CTC targets are the transcript tokens without the prompt, which the prompt formats end without EOS.
-        aux_ctc_config = self.cfg.get("aux_ctc") or {}
-        _check_aux_ctc_config(aux_ctc_config)
-        self.ctc_loss_weight = float(aux_ctc_config.get("ctc_loss_weight", 0.0))
-        if self.ctc_loss_weight > 0:
-            self._setup_aux_ctc(vocab_size, aux_ctc_config)
+        self.ctc_loss_weight = 0.0
+        if self.cfg.get("aux_ctc") is not None:
+            _check_aux_ctc_config(self.cfg.aux_ctc)
+            self._setup_aux_ctc(vocab_size)
 
         if hasattr(self.cfg, 'spec_augment') and self.cfg.spec_augment is not None:
             self.spec_augmentation = EncDecMultiTaskModel.from_config_dict(self.cfg.spec_augment)
@@ -438,11 +437,15 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
         del self.loss
         self.loss = EncDecMultiTaskModel.from_config_dict(self.cfg.loss)
 
-        if self.ctc_loss_weight > 0:
+        if self.cfg.get("aux_ctc") is not None:
             # the CTC head and its blank follow the new vocabulary, from the aux_ctc config checked again
-            aux_ctc_config = self.cfg.get("aux_ctc") or {}
-            _check_aux_ctc_config(aux_ctc_config)
-            self._setup_aux_ctc(vocab_size, aux_ctc_config)
+            _check_aux_ctc_config(self.cfg.aux_ctc)
+            with open_dict(self.cfg.aux_ctc):
+                # the size and tokens of the old vocabulary
+                self.cfg.aux_ctc.decoder.num_classes = -1
+                if "vocabulary" in self.cfg.aux_ctc.decoder:
+                    self.cfg.aux_ctc.decoder.vocabulary = None
+            self._setup_aux_ctc(vocab_size)
 
         # Update config
         with open_dict(self.cfg):
@@ -1448,20 +1451,39 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
 
         return external_timestamps_model
 
-    def _setup_aux_ctc(self, vocab_size: int, aux_ctc_config):
-        """Build the CTC head and loss of ``aux_ctc_config``, checked by ``_check_aux_ctc_config``, for
-        ``vocab_size`` tokens (the blank is one more class).
+    def _setup_aux_ctc(self, vocab_size: int):
+        """Build the CTC head and loss of ``cfg.aux_ctc``, checked by ``_check_aux_ctc_config``, for ``vocab_size``
+        tokens (the blank is one more class), as ``EncDecHybridRNNTCTCModel`` builds them from its ``aux_ctc``.
 
-        ``ctc_reduction`` defaults to ``mean_volume``, the summed CTC losses divided by the number of target tokens,
-        a per-token loss like the attention cross-entropy, so that ``ctc_loss_weight`` weighs two comparable terms.
-        ``zero_infinity`` defaults to False: a transcript too long for its encoder frames makes the loss infinite
-        instead of leaving the CTC term without a word.
+        ``aux_ctc.decoder`` gets the encoder output size as ``feat_in`` and ``vocab_size`` as ``num_classes`` where
+        it leaves them unset, and they are written back to the config. ``ctc_loss_weight`` defaults to 0.5,
+        ``ctc_reduction`` to ``mean_batch`` and ``zero_infinity`` to true, the values of the hybrid models.
         """
-        self.ctc_decoder = ConvASRDecoder(feat_in=self.cfg.model_defaults.asr_enc_hidden, num_classes=vocab_size)
+        aux_ctc_config = self.cfg.aux_ctc
+        with open_dict(aux_ctc_config):
+            decoder_config = aux_ctc_config.decoder
+            if not decoder_config.get("feat_in"):
+                decoder_config.feat_in = self.encoder._feat_out
+            if decoder_config.get("num_classes") is None or decoder_config.num_classes < 1:
+                decoder_config.num_classes = vocab_size
+            if "vocabulary" in decoder_config and not decoder_config.vocabulary:
+                decoder_config.vocabulary = None  # the hybrid configs' empty list, which ConvASRDecoder refuses
+        if decoder_config.num_classes != vocab_size:
+            raise ValueError(
+                f"aux_ctc.decoder.num_classes is {decoder_config.num_classes}, but the CTC head needs the "
+                f"{vocab_size} classes of the tokenizer (the blank is one more); leave it at -1 to take them."
+            )
+        if (vocabulary := decoder_config.get("vocabulary")) and len(vocabulary) != vocab_size:
+            raise ValueError(
+                f"aux_ctc.decoder.vocabulary has {len(vocabulary)} entries, but the tokenizer has {vocab_size} "
+                "classes; leave it empty."
+            )
+        self.ctc_decoder = EncDecMultiTaskModel.from_config_dict(decoder_config)
+        self.ctc_loss_weight = float(aux_ctc_config.get("ctc_loss_weight", 0.5))
         self.ctc_loss = CTCLoss(
             num_classes=vocab_size,
-            zero_infinity=aux_ctc_config.get("zero_infinity", False),
-            reduction=aux_ctc_config.get("ctc_reduction", "mean_volume"),
+            zero_infinity=aux_ctc_config.get("zero_infinity", True),
+            reduction=aux_ctc_config.get("ctc_reduction", "mean_batch"),
         )
 
 
@@ -1540,28 +1562,42 @@ def parse_multitask_prompt(prompt: dict | None) -> list[dict]:
 
 
 def _check_aux_ctc_config(aux_ctc_config) -> None:
-    """Raise ``ValueError`` for an ``aux_ctc`` config that ``EncDecMultiTaskModel`` cannot apply as written."""
-    if unsupported := set(aux_ctc_config) - {"ctc_loss_weight", "ctc_reduction", "zero_infinity"}:
+    """Raise ``ValueError`` for an ``aux_ctc`` config that ``EncDecMultiTaskModel`` cannot apply as written.
+
+    The section has the schema of the hybrid RNNT-CTC models' ``aux_ctc``, except ``decoding`` and ``use_cer``,
+    which configure the CTC decoding of their validation: the AED model decodes with its attention decoder only.
+    """
+    if not hasattr(aux_ctc_config, "keys"):
+        raise ValueError(f"aux_ctc must be a section with a decoder config, got {aux_ctc_config!r}.")
+    if unread := set(aux_ctc_config) & {"decoding", "use_cer"}:
         raise ValueError(
-            f"aux_ctc has keys that EncDecMultiTaskModel does not read: {sorted(unsupported)}. Its CTC head is a "
-            "ConvASRDecoder on the encoder output; set only ctc_loss_weight, ctc_reduction and zero_infinity."
+            f"aux_ctc sets {sorted(unread)}, the CTC decoding of the hybrid RNNT-CTC models' validation, but "
+            "EncDecMultiTaskModel decodes with its attention decoder only; remove them."
         )
-    ctc_loss_weight = aux_ctc_config.get("ctc_loss_weight", 0.0)
+    if unsupported := set(aux_ctc_config) - {"decoder", "ctc_loss_weight", "ctc_reduction", "zero_infinity"}:
+        raise ValueError(
+            f"aux_ctc has keys that EncDecMultiTaskModel does not read: {sorted(unsupported)}; it reads decoder, "
+            "ctc_loss_weight, ctc_reduction and zero_infinity."
+        )
+    if not hasattr(aux_ctc_config.get("decoder"), "keys"):
+        raise ValueError(
+            "aux_ctc.decoder must be the config of the CTC head, as in the hybrid RNNT-CTC models, e.g. "
+            "{_target_: nemo.collections.asr.modules.ConvASRDecoder, feat_in: null, num_classes: -1, vocabulary: []}."
+        )
+    ctc_loss_weight = aux_ctc_config.get("ctc_loss_weight", 0.5)
     if (
         isinstance(ctc_loss_weight, bool)
         or not isinstance(ctc_loss_weight, (int, float))
-        or not 0 <= ctc_loss_weight < 1
+        or not 0 < ctc_loss_weight < 1
     ):
         raise ValueError(
-            "aux_ctc.ctc_loss_weight must be a number from 0 up to but not including 1 (at 1 the attention decoder "
-            f"gets no loss and does not train), got {ctc_loss_weight!r}."
+            "aux_ctc.ctc_loss_weight must be a number between 0 and 1, both excluded (at 0 nothing trains the CTC "
+            f"head; at 1 the attention decoder gets no loss), got {ctc_loss_weight!r}."
         )
-    if ctc_loss_weight == 0 and (unused := set(aux_ctc_config) & {"ctc_reduction", "zero_infinity"}):
-        raise ValueError(f"aux_ctc sets {sorted(unused)}, which apply only with ctc_loss_weight > 0.")
-    reduction = aux_ctc_config.get("ctc_reduction", "mean_volume")
-    if reduction not in ("mean_volume", "mean_batch", "mean", "sum"):
+    reduction = aux_ctc_config.get("ctc_reduction", "mean_batch")
+    if reduction not in ("mean_batch", "mean_volume", "mean", "sum"):
         raise ValueError(
-            f"aux_ctc.ctc_reduction must be one of mean_volume, mean_batch, mean or sum, got {reduction!r}."
+            f"aux_ctc.ctc_reduction must be one of mean_batch, mean_volume, mean or sum, got {reduction!r}."
         )
-    if not isinstance(aux_ctc_config.get("zero_infinity", False), bool):
+    if not isinstance(aux_ctc_config.get("zero_infinity", True), bool):
         raise ValueError(f"aux_ctc.zero_infinity must be a bool, got {aux_ctc_config.get('zero_infinity')!r}.")
