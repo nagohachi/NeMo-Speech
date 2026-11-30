@@ -98,6 +98,8 @@ model:
     # use_bucketing: false, batch_duration: null, use_packed_sequence_sampling: true and a batch_tokens budget.
     # The packed training step logs no training_batch metrics. Evaluation datasets do not accept it.
     # pack_sequences: true
+    # with pack_sequences: the waveforms stay int16 from decoding to the GPU (half the bytes to collate, pin and copy)
+    # int16_audio: true
 
 
   validation_ds:
@@ -156,6 +158,9 @@ model:
     dither: 0.00001
     pad_to: 0
     pad_value: 0.0
+    # with train_ds.pack_sequences: run the device work of the sequence-packed frontend before and after its STFT
+    # through torch.compile (the padded forward stays eager); needs a PyTorch with torch._dynamo.config.optimize_ddp
+    # compile_packed: true
 
   # SpecAugment is applied either in the model or in the data layer
   spec_augment:

@@ -17,6 +17,7 @@ import functools
 import inspect
 import os
 import random
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -30,6 +31,7 @@ from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
 from torch.nn.parallel import DistributedDataParallel
 
 from nemo.collections.asr.models import EncDecCTCModel
+from nemo.collections.asr.modules import conformer_encoder as conformer_encoder_module
 from nemo.collections.asr.modules import transformer_encoder_utils
 from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
 from nemo.collections.asr.parts.packed_sequence import (
@@ -38,7 +40,9 @@ from nemo.collections.asr.parts.packed_sequence import (
     packed_slot_layout,
     unpack_encoder_output,
 )
+from nemo.collections.asr.parts.submodules import conformer_modules as conformer_modules_module
 from nemo.collections.asr.parts.submodules import packed_attention as packed_attention_module
+from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
 from nemo.collections.asr.parts.submodules.conformer_modules import (
     ConformerConvolution,
     ConformerFeedForward,
@@ -52,6 +56,7 @@ from nemo.collections.asr.parts.submodules.multi_head_attention import (
 from nemo.collections.asr.parts.submodules.subsampling import ConvSubsampling
 from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
+from tests.collections.asr.numerics_test_utils import calc_rel_error
 from tests.collections.asr.packed_compile_test_utils import clear_packed_compile_caches
 
 
@@ -612,6 +617,143 @@ class TestPackedConformerConvolution:
         padded_out[valid].square().sum().backward()
         packed_out.square().sum().backward()
         torch.testing.assert_close(packed_in.grad[valid], padded_in.grad[valid])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "kernel_size,stride,padding,expected",
+        [(5, 1, None, (4, 0)), (3, 2, None, (2, 1)), (5, 1, 2, (2, 2)), (4, 1, [1, 2], (1, 2))],
+        ids=["causal", "causal_strided", "symmetric", "asymmetric"],
+    )
+    def test_causal_conv1d_reports_its_padding(self, kernel_size, stride, padding, expected):
+        """Check that CausalConv1D reports the zero frames it adds before and after its input, for the causal
+        default, a stride, an integer and a [left, right] padding."""
+        conv = CausalConv1D(4, 4, kernel_size, stride=stride, padding=padding)
+        assert (conv.left_padding, conv.right_padding) == expected
+
+    @pytest.mark.unit
+    def test_packed_row_kernel_runs_only_the_depthwise_convolution_it_covers(self, monkeypatch):
+        """Check the choice of the packed row kernel: a CausalConv1D depthwise convolution of the module on CUDA
+        with Triton in float32, bfloat16 or float16; the CPU, float64, a missing Triton, use_triton=False, another
+        convolution class, a stride, a dilation, the groups or the padding of a different convolution take the gapped
+        form; use_triton=True asks for the kernel even without Triton. A stand-in tensor carries ``is_cuda`` and
+        ``dtype``, so the check runs without a GPU."""
+        monkeypatch.setattr(conformer_modules_module, "TRITON_AVAILABLE", True)
+        cuda_x, cpu_x = SimpleNamespace(is_cuda=True, dtype=torch.float32), torch.zeros(1)
+        cuda_float64_x = SimpleNamespace(is_cuda=True, dtype=torch.float64)
+        runs_kernel = conformer_modules_module._should_run_packed_depthwise_kernel
+        depthwise = ConformerConvolution(d_model=8, kernel_size=9).depthwise_conv
+        causal_depthwise = ConformerConvolution(d_model=8, kernel_size=5, conv_context_size="causal").depthwise_conv
+        assert runs_kernel(depthwise, cuda_x) and runs_kernel(causal_depthwise, cuda_x)
+        assert not runs_kernel(depthwise, cpu_x)
+        assert not runs_kernel(depthwise, cuda_float64_x)
+        for dtype in (torch.bfloat16, torch.float16):
+            assert runs_kernel(depthwise, SimpleNamespace(is_cuda=True, dtype=dtype)), dtype
+        for conv in (
+            torch.nn.Conv1d(8, 8, 9, padding=4, groups=8),
+            CausalConv1D(8, 8, 9, stride=2, padding=None, groups=8),
+            CausalConv1D(8, 8, 9, dilation=2, padding=None, groups=8),
+            CausalConv1D(8, 8, 9, padding=[4, 4], groups=1),
+            CausalConv1D(8, 8, 9, padding=1, groups=8),  # an output longer than the input
+        ):
+            assert not runs_kernel(conv, cuda_x), conv
+        assert not runs_kernel(depthwise, cuda_x, use_triton=False)
+        monkeypatch.setattr(conformer_modules_module, "TRITON_AVAILABLE", False)
+        assert not runs_kernel(depthwise, cuda_x)
+        assert runs_kernel(depthwise, cuda_x, use_triton=True)
+
+    @pytest.mark.unit
+    def test_use_triton_without_triton_raises_on_the_packed_forward(self, monkeypatch):
+        """Check that use_triton=True without Triton raises ModuleNotFoundError with the installation message on the
+        packed forward that would launch the kernel, while the default use_triton=None takes the gapped form. The
+        kernel check sees a CUDA stand-in, so the test runs without a GPU."""
+        monkeypatch.setattr(conformer_modules_module, "TRITON_AVAILABLE", False)
+        check = conformer_modules_module._should_run_packed_depthwise_kernel
+        monkeypatch.setattr(
+            conformer_modules_module,
+            "_should_run_packed_depthwise_kernel",
+            lambda conv_module, x, **kwargs: check(
+                conv_module, SimpleNamespace(is_cuda=True, dtype=x.dtype), **kwargs
+            ),
+        )
+        module = ConformerConvolution(d_model=6, kernel_size=5).eval()
+        packed = pack_encoder_output(torch.randn(2, 7, 6), torch.tensor([7, 3]))
+        layout = packed_slot_layout(packed, gap=4)
+        assert module.forward_packed(packed.data, layout).shape == (10, 6)
+        module.use_triton = True
+        with pytest.raises(ModuleNotFoundError, match="Triton is not installed"):
+            module.forward_packed(packed.data, layout)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("use_triton", [None, False, True])
+    def test_encoder_warns_when_use_triton_asks_for_a_conv_module_the_kernel_does_not_cover(
+        self, monkeypatch, use_triton
+    ):
+        """Check that use_triton=True with a conv module whose depthwise convolution the packed row kernel does not
+        cover (a plain Conv1d here) logs a warning at construction, as the subsampling kernels do, and that the
+        modules the encoder builds by default and the other use_triton values log none."""
+        warnings = []
+        monkeypatch.setattr(
+            conformer_encoder_module.logging, "warning", lambda msg, *args, **kwargs: warnings.append(str(msg))
+        )
+        ConformerEncoder(feat_in=10, n_layers=2, d_model=8, use_triton=use_triton)
+        assert not any("packed depthwise" in message for message in warnings)
+        ConformerEncoder(
+            feat_in=10, n_layers=2, d_model=8, use_triton=use_triton, conv=_ConformerConvolutionWithPlainDepthwise
+        )
+        assert any("packed depthwise" in message for message in warnings) == (use_triton is True)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("use_triton", [None, False, True])
+    def test_encoder_use_triton_reaches_the_packed_conv_modules(self, use_triton):
+        """Check that the encoder's use_triton, the switch of its subsampling kernels, also switches the packed row
+        kernel of its ConformerConvolution modules."""
+        encoder = ConformerEncoder(feat_in=10, n_layers=2, d_model=8, use_triton=use_triton)
+        assert [layer.conv.use_triton for layer in encoder.layers] == [use_triton, use_triton]
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="CUDA and Triton are required")
+    @pytest.mark.parametrize("kernel_size,conv_context_size", [(9, None), (4, None), (5, "causal")])
+    def test_cuda_runs_the_packed_row_kernel_and_matches_the_gapped_form(
+        self, monkeypatch, kernel_size, conv_context_size
+    ):
+        """Check float32 on CUDA against float64 on the CPU in evaluation mode: there the batch normalization passes a
+        gradient to the depthwise bias, which the batch statistics of training mode cancel (a zero to compare)."""
+        monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+        calls = []
+        original_run_conv = conformer_modules_module.run_packed_depthwise_conv1d
+        monkeypatch.setattr(
+            conformer_modules_module,
+            "run_packed_depthwise_conv1d",
+            lambda *args: calls.append(1) or original_run_conv(*args),
+        )
+        torch.manual_seed(1)
+        module = ConformerConvolution(d_model=48, kernel_size=kernel_size, conv_context_size=conv_context_size)
+        # running statistics away from the initial zero mean and unit variance
+        module.batch_norm.running_mean.uniform_(-0.5, 0.5)
+        module.batch_norm.running_var.uniform_(0.5, 2.0)
+        reference = copy.deepcopy(module).double().eval()
+        module = module.cuda().eval()
+        lengths = torch.tensor([300, 1, 3, 77, 9])
+        padded = torch.randn(len(lengths), 300, 48, dtype=torch.float64)
+        outputs, grads = {}, {}
+        for name, conv_module, device, dtype in (
+            ("cuda", module, "cuda", torch.float32),
+            ("cpu", reference, "cpu", None),
+        ):
+            packed = pack_encoder_output(padded.to(device=device, dtype=dtype or padded.dtype), lengths.to(device))
+            data = packed.data.detach().requires_grad_()
+            out = conv_module.forward_packed(data, packed_slot_layout(packed, gap=kernel_size - 1))
+            loss_weights = torch.linspace(-1, 1, out.numel(), dtype=torch.float64).view_as(out)
+            (out * loss_weights.to(device=device, dtype=out.dtype)).sum().backward()
+            outputs[name] = out.detach().double().cpu()
+            grads[name] = [data.grad.double().cpu()] + [p.grad.double().cpu() for p in conv_module.parameters()]
+        assert calls
+        # the float32 sums of the pointwise convolutions and the normalization reach 1.1e-5 (kernel size 4);
+        # the depthwise kernel alone is held to 1e-5 in test_packed_depthwise_conv.py
+        assert calc_rel_error(outputs["cuda"], outputs["cpu"]) < 1e-4
+        for actual, expected in zip(grads["cuda"], grads["cpu"], strict=True):
+            assert calc_rel_error(actual, expected) < 1e-4
 
 
 class TestPackedConformerEncoder:
@@ -1907,3 +2049,15 @@ def _calc_ddp_gradients(*, device, rank, self_attention_model, compile_packed_la
         weights = torch.randn(out.shape, generator=torch.Generator().manual_seed(3)).to(device)
         (out.float() * weights).sum().backward()
     return {name: p.grad.clone() for name, p in encoder.named_parameters() if p.grad is not None}
+
+
+class _ConformerConvolutionWithPlainDepthwise(ConformerConvolution):
+    """A conv module whose depthwise convolution is a plain Conv1d, which the packed row kernel does not cover."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        channels = self.depthwise_conv.in_channels
+        kernel_size = self.depthwise_conv.kernel_size[0]
+        self.depthwise_conv = torch.nn.Conv1d(
+            channels, channels, kernel_size, padding=(kernel_size - 1) // 2, groups=channels
+        )
