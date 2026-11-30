@@ -27,6 +27,7 @@ from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict
 from torch.utils.data import DataLoader
 
 from nemo.collections.asr.data.audio_to_text_lhotse_prompted import (
+    PackedPromptedAudioToTextMiniBatch,
     PromptedAudioToTextLhotseDataset,
     PromptedAudioToTextMiniBatch,
 )
@@ -39,8 +40,10 @@ from nemo.collections.asr.parts.mixins.transcription import (
     InternalTranscribeConfig,
     TranscribeConfig,
 )
+from nemo.collections.asr.parts.packed_sequence import PackedEncoderActivations
 from nemo.collections.asr.parts.preprocessing.segment import ChannelSelectorType
 from nemo.collections.asr.parts.submodules.multitask_decoding import MultiTaskDecoding, MultiTaskDecodingConfig
+from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
 from nemo.collections.asr.parts.submodules.token_classifier import TokenClassifier
 from nemo.collections.asr.parts.utils.chunking_utils import merge_all_hypotheses, merge_parallel_chunks
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis
@@ -270,6 +273,9 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
             timestamps_asr_model = None
         # Using object.__setattr__ to bypass PyTorch's module registration
         object.__setattr__(self, 'timestamps_asr_model', timestamps_asr_model)
+
+        # the training data was set up by ModelPT.__init__ before the modules existed: check them now
+        _check_packed_training_modules(self.cfg.get("train_ds"), self.encoder, getattr(self, "ctc_decoder", None))
 
     def change_decoding_strategy(self, decoding_cfg: DictConfig):
         """
@@ -651,6 +657,14 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
             # Adding this to support processing audio files of arbitrary length by chunking them into hour-long segments.
             config.cut_into_windows_duration = 3600
             config.cut_into_windows_hop = 3600
+        # pack_sequences and int16_audio configure the dataset, not the Lhotse dataloader (which would log them as
+        # ignored keys); the copy without them is resolved while the config is still attached to the model config
+        pack_sequences = config.get("pack_sequences", False)
+        int16_audio = config.get("int16_audio", False)
+        if "pack_sequences" in config or "int16_audio" in config:
+            config = OmegaConf.to_container(config, resolve=True) if isinstance(config, DictConfig) else dict(config)
+            config.pop("pack_sequences", None)
+            config.pop("int16_audio", None)
         return get_lhotse_dataloader_from_config(
             config,
             global_rank=global_rank,
@@ -659,12 +673,21 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
                 tokenizer=self.tokenizer,
                 prompt=self.prompt,
                 enable_chunking=enable_chunking,  # <-- enables chunking
+                # token-flat batches for the sequence-packed teacher forcing of training_step
+                pack_sequences=pack_sequences,
+                # int16_audio: keep the packed waveforms as int16 up to the preprocessor
+                int16_audio=int16_audio,
             ),
             tokenizer=self.tokenizer,
         )
 
     def setup_training_data(self, train_data_config: Optional[DictConfig]):
 
+        _check_packed_training_config(self.cfg, train_data_config)
+        # ModelPT.__init__ sets up the training data before __init__ builds the modules; __init__ checks them at its
+        # end, and a later setup (or a setup after a module change) checks them here
+        if "encoder" in self._modules:
+            _check_packed_training_modules(train_data_config, self.encoder, getattr(self, "ctc_decoder", None))
         # create audio-only data loader
         self._update_dataset_config(dataset_name='train', config=train_data_config)
         self._train_dl = self._setup_dataloader_from_config(config=train_data_config)
@@ -700,6 +723,7 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
         """
         if 'shuffle' not in val_data_config:
             val_data_config['shuffle'] = False
+        _refuse_packed_training_options(val_data_config, "validation_ds")
 
         # preserve config
         self._update_dataset_config(dataset_name='validation', config=val_data_config)
@@ -716,6 +740,7 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
         """
         if 'shuffle' not in test_data_config:
             test_data_config['shuffle'] = False
+        _refuse_packed_training_options(test_data_config, "test_ds")
 
         # preserve config
         self._update_dataset_config(dataset_name='test', config=test_data_config)
@@ -834,10 +859,50 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
 
         return transf_log_probs, encoded_len, enc_states, enc_mask, encoded
 
+    def forward_sequence_packed(
+        self, batch: PackedPromptedAudioToTextMiniBatch
+    ) -> tuple[torch.Tensor, PackedAttentionContext, PackedEncoderActivations]:
+        """Run the teacher-forced forward over a sequence-packed batch without computing a padded frame or token.
+
+        The training-time counterpart of ``forward`` for ``PackedPromptedAudioToTextMiniBatch``:
+        the preprocessor, SpecAugment, the encoder and the decoder run their sequence-packed forms
+        (see ``ConformerEncoder.forward_sequence_packed`` and ``TransformerDecoderNM.forward_packed``).
+
+        Returns:
+            The log-probabilities of the decoder targets, shape ``(U_total, V)``,
+            the packing metadata of the decoder tokens, and the packed encoder output.
+        """
+        if self.use_transf_encoder:
+            raise NotImplementedError("The Transformer encoder between encoder and decoder has no packed form.")
+        # the sample counts on the host size the frontend, which carries them on (as frame counts) to the encoder
+        features = self.preprocessor.forward_packed(
+            batch.audio, batch.audio_lens, batch.audio_cu_seqlens, host_length=batch.host_audio_lens
+        )
+        if self.spec_augmentation is not None and self.training:
+            features = self.spec_augmentation.forward_packed(features)
+        encoded = self.encoder.forward_sequence_packed(features)
+        enc_states = self.encoder_decoder_proj(encoded.data)
+        # the cross-attention reads only the utterance boundaries of the encoder output
+        encoder_context = PackedAttentionContext(encoded, rel_pos_kernel=False)
+        # the token count and the longest sequence are known on the host: no device read
+        decoder_context = PackedAttentionContext.from_lengths(
+            batch.prompted_transcript_lens - 1,
+            total_tokens=batch.decoder_input_ids.shape[0],
+            max_seqlen=batch.max_decoder_len,
+        )
+        dec_states = self.transf_decoder.forward_packed(
+            batch.decoder_input_ids, decoder_context, enc_states, encoder_context
+        )
+        # the head is type-checked for (B, T, D) input
+        log_probs = self.log_softmax(hidden_states=dec_states.unsqueeze(0)).squeeze(0)
+        return log_probs, decoder_context, encoded
+
     # PTL-specific methods
-    def training_step(self, batch: PromptedAudioToTextMiniBatch, batch_nb):
+    def training_step(self, batch: PromptedAudioToTextMiniBatch | PackedPromptedAudioToTextMiniBatch, batch_nb):
         if batch is None:
             return torch.tensor([0.0])
+        if isinstance(batch, PackedPromptedAudioToTextMiniBatch):
+            return self._run_packed_training_step(batch)
 
         input_ids, labels = batch.get_decoder_inputs_outputs()
         input_ids_lens = batch.prompted_transcript_lens - 1
@@ -903,6 +968,39 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
                 'output_to_padding_ratio': num_tokens / tot_tokens,
             }
         )
+        return {"loss": loss, "log": metric_dict}
+
+    def _run_packed_training_step(self, batch: PackedPromptedAudioToTextMiniBatch):
+        log_probs, decoder_context, encoded = self.forward_sequence_packed(batch)
+        if self.cfg.get("use_loss_mask_for_prompt", False):
+            # the target at position p of a sequence is token p + 1 of its prompted transcript,
+            # a transcript token from p = prompt_len - 1 on (the mask of the padded training_step)
+            loss_mask = decoder_context.position_ids >= (batch.prompt_lens - 1)[decoder_context.sequence_ids]
+        else:
+            loss_mask = batch.decoder_targets != self.tokenizer.pad_id
+        transf_loss = self.loss(
+            log_probs=log_probs.unsqueeze(0),
+            labels=batch.decoder_targets.unsqueeze(0),
+            output_mask=loss_mask.unsqueeze(0),
+        )
+        loss, metric_dict = transf_loss, {}
+        if self.ctc_loss_weight > 0:
+            ctc_loss = self.ctc_loss.forward_packed(
+                self.ctc_decoder.forward_packed(encoded),
+                targets=batch.transcript,
+                target_lengths=batch.transcript_lens,
+                # the transcripts are padded to the longest one, so no target is longer than their width
+                check_lengths=False,
+            )
+            loss = (1 - self.ctc_loss_weight) * transf_loss + self.ctc_loss_weight * ctc_loss
+            metric_dict = {'train_ctc_loss': ctc_loss, 'train_attn_loss': transf_loss}
+        metric_dict |= {
+            'train_loss': loss,
+            'learning_rate': torch.as_tensor(self._optimizer.param_groups[0]['lr']),
+            'batch_size': torch.as_tensor(batch.audio_lens.shape[0]),
+            'num_frames': batch.audio_lens.sum().float(),
+            'num_tokens': batch.prompted_transcript_lens.sum().float(),
+        }
         return {"loss": loss, "log": metric_dict}
 
     def validation_pass(self, batch: PromptedAudioToTextMiniBatch, batch_idx, dataloader_idx=0, eval_mode="val"):
@@ -1601,3 +1699,65 @@ def _check_aux_ctc_config(aux_ctc_config) -> None:
         )
     if not isinstance(aux_ctc_config.get("zero_infinity", True), bool):
         raise ValueError(f"aux_ctc.zero_infinity must be a bool, got {aux_ctc_config.get('zero_infinity')!r}.")
+
+
+def _check_packed_training_config(model_config: DictConfig, train_data_config: Optional[DictConfig]):
+    """Refuse, before any data is read, the settings that the sequence-packed training step does not support.
+
+    ``train_ds.pack_sequences`` makes ``training_step`` run ``_run_packed_training_step`` on sequence-packed batches.
+    The checks read only the configs; ``_check_packed_training_modules`` checks the modules once they exist.
+    """
+    if not train_data_config or not train_data_config.get("pack_sequences", False):
+        return
+    transf_encoder_config = model_config.get("transf_encoder")
+    if transf_encoder_config is not None and transf_encoder_config.get("num_layers", 0) > 0:
+        raise ValueError("train_ds.pack_sequences: the Transformer encoder (transf_encoder) has no packed form.")
+    if model_config.loss.get("predict_last_k", 0):
+        raise ValueError(
+            "train_ds.pack_sequences: loss.predict_last_k would keep the last tokens of the whole packed batch, "
+            "not of each utterance. Set loss.predict_last_k to 0."
+        )
+
+
+def _check_packed_training_modules(
+    train_data_config: Optional[DictConfig], encoder: torch.nn.Module, ctc_decoder: Optional[torch.nn.Module]
+):
+    """Refuse an encoder or a CTC head that the sequence-packed training step cannot run.
+
+    ``ctc_decoder`` is the head of the auxiliary CTC loss, or None without it.
+    """
+    if not train_data_config:
+        return
+    if not train_data_config.get("pack_sequences", False):
+        if train_data_config.get("int16_audio", False):
+            raise ValueError(
+                "train_ds.int16_audio needs train_ds.pack_sequences: only the sequence-packed batches carry int16 "
+                "audio, which the preprocessor's forward_packed converts."
+            )
+        return
+    if not hasattr(encoder, "forward_sequence_packed"):
+        raise ValueError(
+            f"train_ds.pack_sequences: the encoder {type(encoder).__name__} has no forward_sequence_packed; "
+            "the packed training step needs an encoder with a sequence-packed forward, such as ConformerEncoder."
+        )
+    if ctc_decoder is not None and not hasattr(ctc_decoder, "forward_packed"):
+        raise ValueError(
+            f"train_ds.pack_sequences: the CTC head {type(ctc_decoder).__name__} of aux_ctc.decoder has no "
+            "forward_packed; the packed training step needs a CTC head with a sequence-packed forward, such as "
+            "ConvASRDecoder."
+        )
+    if ctc_decoder is not None and ctc_decoder.is_adapter_available():
+        raise ValueError(
+            "train_ds.pack_sequences: the CTC head of aux_ctc has adapters, which its sequence-packed forward does "
+            "not apply. Train with padded batches or without the adapters."
+        )
+
+
+def _refuse_packed_training_options(config, name: str):
+    """Raise if an evaluation dataset config sets an option that only the packed training step supports."""
+    for key in ("pack_sequences", "int16_audio"):
+        if config.get(key, False):
+            raise ValueError(
+                f"{name}.{key}: only the training step runs on sequence-packed batches (and their int16 audio); "
+                f"evaluation needs padded batches. Remove {key} from this config."
+            )
