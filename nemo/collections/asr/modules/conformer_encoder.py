@@ -596,7 +596,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         for conv_module in conv_modules:
             # one switch for the Triton kernels of the encoder: the subsampling and the packed depthwise conv
             conv_module.use_triton = use_triton
-        if use_triton and not all(conv_module.supports_packed_depthwise_kernel() for conv_module in conv_modules):
+        if use_triton and not all(conv_module.can_run_packed_depthwise_kernel() for conv_module in conv_modules):
             logging.warning(
                 "use_triton=True was requested, but the packed depthwise convolution kernel only covers CausalConv1D "
                 "depthwise convolutions with stride 1 and no dilation, falling back to PyTorch for the others."

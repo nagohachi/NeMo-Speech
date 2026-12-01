@@ -817,7 +817,8 @@ def _guard_packed_waveforms(
     guarded = x.new_zeros(guarded_size)
     positions = torch.arange(x.numel(), device=x.device)
     # the utterance of every sample; the boundaries are all of cu_seqlens, not cu_seqlens[1:]: Inductor's bucketize
-    # drops the offset of a sliced boundary tensor with dynamic sizes (torch 2.12) and reads cu_seqlens[:-1]
+    # drops the offset of a sliced boundary tensor (torch 2.12) and reads cu_seqlens[:-1]
+    # (https://github.com/pytorch/pytorch/issues/182343, fixed in torch 2.13 by pytorch/pytorch#184043)
     sample_sequence_ids = torch.bucketize(positions, cu_seqlens, right=True) - 1
     positions = positions - cu_seqlens[sample_sequence_ids] + block_offsets[sample_sequence_ids] + pad_left
     if not exact_pad:

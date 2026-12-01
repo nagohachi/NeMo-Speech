@@ -1667,14 +1667,14 @@ def _check_aux_ctc_config(aux_ctc_config) -> None:
     """
     if not hasattr(aux_ctc_config, "keys"):
         raise ValueError(f"aux_ctc must be a section with a decoder config, got {aux_ctc_config!r}.")
-    if unread := set(aux_ctc_config) & {"decoding", "use_cer"}:
+    if decoding_keys := set(aux_ctc_config) & {"decoding", "use_cer"}:
         raise ValueError(
-            f"aux_ctc sets {sorted(unread)}, the CTC decoding of the hybrid RNNT-CTC models' validation, but "
+            f"aux_ctc sets {sorted(decoding_keys)}, the CTC decoding of the hybrid RNNT-CTC models' validation, but "
             "EncDecMultiTaskModel decodes with its attention decoder only; remove them."
         )
-    if unsupported := set(aux_ctc_config) - {"decoder", "ctc_loss_weight", "ctc_reduction", "zero_infinity"}:
+    if unknown_keys := set(aux_ctc_config) - {"decoder", "ctc_loss_weight", "ctc_reduction", "zero_infinity"}:
         raise ValueError(
-            f"aux_ctc has keys that EncDecMultiTaskModel does not read: {sorted(unsupported)}; it reads decoder, "
+            f"aux_ctc has keys that EncDecMultiTaskModel does not read: {sorted(unknown_keys)}; it reads decoder, "
             "ctc_loss_weight, ctc_reduction and zero_infinity."
         )
     if not hasattr(aux_ctc_config.get("decoder"), "keys"):
@@ -1707,7 +1707,14 @@ def _check_packed_training_config(model_config: DictConfig, train_data_config: O
     ``train_ds.pack_sequences`` makes ``training_step`` run ``_run_packed_training_step`` on sequence-packed batches.
     The checks read only the configs; ``_check_packed_training_modules`` checks the modules once they exist.
     """
-    if not train_data_config or not train_data_config.get("pack_sequences", False):
+    if not train_data_config:
+        return
+    if not train_data_config.get("pack_sequences", False):
+        if train_data_config.get("int16_audio", False):
+            raise ValueError(
+                "train_ds.int16_audio needs train_ds.pack_sequences: only the sequence-packed batches carry int16 "
+                "audio, which the preprocessor's forward_packed converts."
+            )
         return
     transf_encoder_config = model_config.get("transf_encoder")
     if transf_encoder_config is not None and transf_encoder_config.get("num_layers", 0) > 0:
@@ -1726,14 +1733,7 @@ def _check_packed_training_modules(
 
     ``ctc_decoder`` is the head of the auxiliary CTC loss, or None without it.
     """
-    if not train_data_config:
-        return
-    if not train_data_config.get("pack_sequences", False):
-        if train_data_config.get("int16_audio", False):
-            raise ValueError(
-                "train_ds.int16_audio needs train_ds.pack_sequences: only the sequence-packed batches carry int16 "
-                "audio, which the preprocessor's forward_packed converts."
-            )
+    if not train_data_config or not train_data_config.get("pack_sequences", False):
         return
     if not hasattr(encoder, "forward_sequence_packed"):
         raise ValueError(

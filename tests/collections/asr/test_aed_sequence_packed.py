@@ -36,6 +36,7 @@ from nemo.collections.asr.data.audio_to_text_lhotse_prompted import (
 )
 from nemo.collections.asr.models.aed_multitask_models import EncDecMultiTaskModel
 from nemo.collections.asr.modules.audio_preprocessing import INT16_AUDIO_SCALE
+from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
 from nemo.collections.asr.modules.conv_asr import ConvASRDecoder
 from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
 from nemo.collections.common.data import apply_prompt_format_fn
@@ -118,6 +119,29 @@ def test_int16_audio_without_pack_sequences_is_refused_at_setup(asr_model):
     """Check that the model setup refuses train_ds.int16_audio without pack_sequences before building the loader."""
     with pytest.raises(ValueError, match="train_ds.int16_audio needs train_ds.pack_sequences"):
         asr_model.setup_training_data(OmegaConf.create({"use_lhotse": True, "int16_audio": True}))
+
+
+@pytest.mark.unit
+def test_model_build_refuses_int16_audio_without_pack_sequences_before_the_encoder(
+    tmp_path, monkeypatch, asr_model, cuts
+):
+    """Check that building the model from a config with train_ds.int16_audio but no pack_sequences raises when
+    ModelPT.__init__ sets up the training data, before the encoder is built: a config error needs no modules."""
+    encoders_built = []
+    encoder_init = ConformerEncoder.__init__
+    monkeypatch.setattr(
+        ConformerEncoder,
+        "__init__",
+        lambda self, *args, **kwargs: encoders_built.append(1) or encoder_init(self, *args, **kwargs),
+    )
+    cfg = asr_model.cfg.copy()
+    with open_dict(cfg):
+        cfg.train_ds = _make_loader_config(_save_cuts(cuts, tmp_path), pin_memory=False)
+        cfg.train_ds.pop("pack_sequences", None)
+        cfg.train_ds.int16_audio = True
+    with pytest.raises(ValueError, match="train_ds.int16_audio needs train_ds.pack_sequences"):
+        EncDecMultiTaskModel(cfg=cfg)
+    assert not encoders_built
 
 
 @pytest.mark.unit

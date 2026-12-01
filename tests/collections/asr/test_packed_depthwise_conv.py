@@ -106,6 +106,50 @@ def test_compiles_without_graph_breaks_for_new_frame_counts():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "grad_inputs", [("x",), ("weight", "bias"), ("weight",), ("bias",), ("x", "weight", "bias")], ids="+".join
+)
+def test_backward_computes_only_the_gradients_that_autograd_asks_for(monkeypatch, grad_inputs):
+    """Check that a frozen weight and bias skip the weight-gradient kernel and an input without gradient skips the
+    mirrored convolution, and that the gradients that are computed equal those of the gapped convolution."""
+    from nemo.collections.asr.parts.triton import packed_depthwise_conv
+
+    launches = []
+    original_launch_rows, original_launch_weight = (
+        packed_depthwise_conv._launch_shifted_rows,
+        packed_depthwise_conv._launch_weight_grad_sums,
+    )
+    monkeypatch.setattr(
+        packed_depthwise_conv,
+        "_launch_shifted_rows",
+        lambda *args, mirrored, **kwargs: launches.append("input" if mirrored else "forward")
+        or original_launch_rows(*args, mirrored=mirrored, **kwargs),
+    )
+    monkeypatch.setattr(
+        packed_depthwise_conv,
+        "_launch_weight_grad_sums",
+        lambda *args, **kwargs: launches.append("weight") or original_launch_weight(*args, **kwargs),
+    )
+    conv_module, layout, x, grad = _make_case(48, 9, [4, 4], has_bias=True)
+    x = x.detach().requires_grad_("x" in grad_inputs)
+    conv_module.weight.requires_grad_("weight" in grad_inputs)
+    conv_module.bias.requires_grad_("bias" in grad_inputs)
+    out = run_packed_depthwise_conv1d(
+        x, conv_module.weight, conv_module.bias, layout.token_slots, conv_module.left_padding
+    )
+    inputs = {"x": x, "weight": conv_module.weight, "bias": conv_module.bias}
+    grads = torch.autograd.grad(out, [inputs[name] for name in grad_inputs], grad)
+
+    expected_launches = ["forward"] + ["input"] * ("x" in grad_inputs)
+    expected_launches += ["weight"] * bool({"weight", "bias"} & set(grad_inputs))
+    assert launches == expected_launches
+    gapped_out = layout.gather(conv_module(layout.scatter(x).transpose(0, 1).unsqueeze(0)).squeeze(0).transpose(0, 1))
+    expected = torch.autograd.grad(gapped_out, [inputs[name] for name in grad_inputs], grad)
+    for name, actual, reference in zip(grad_inputs, grads, expected, strict=True):
+        assert calc_rel_error(actual, reference) <= 1e-5, name
+
+
+@pytest.mark.unit
 def test_empty_input_returns_empty_output_and_zero_gradients():
     """Check that no frames give an empty output and zero weight and bias gradients."""
     weight = torch.randn(8, 1, 9, device="cuda", requires_grad=True)
