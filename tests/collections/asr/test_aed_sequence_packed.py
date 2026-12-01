@@ -127,6 +127,37 @@ def test_int16_audio_gives_the_float_features_on_cuda(asr_model, cuts):
 
 
 @pytest.mark.unit
+def test_packed_training_step_gives_the_same_loss_for_int16_and_float_audio(asr_model_ctc, cuts):
+    """Check that the packed training step of an int16 batch gives the loss of the same batch as float32 samples,
+    the two dtypes that the batches of one run can carry."""
+    asr_model_ctc.eval()
+    _, packed_ds = _make_datasets(asr_model_ctc)
+    int16_batch, float_batch = packed_ds[cuts], _with_float_audio(packed_ds[cuts])
+    with torch.no_grad():
+        int16_loss = asr_model_ctc.training_step(int16_batch, batch_nb=0)["loss"]
+        float_loss = asr_model_ctc.training_step(float_batch, batch_nb=0)["loss"]
+    assert int16_batch.audio.dtype == torch.int16 and float_batch.audio.dtype == torch.float32
+    assert torch.equal(int16_loss, float_loss)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["train_ds", "validation_ds", "test_ds"])
+def test_setup_refuses_the_removed_int16_audio_option(asr_model, name):
+    """Check that a dataset config with int16_audio, the option that packed batches no longer need, raises instead of
+    reaching the Lhotse dataloader as an ignored key."""
+    setup = {
+        "train_ds": asr_model.setup_training_data,
+        "validation_ds": asr_model.setup_validation_data,
+        "test_ds": asr_model.setup_test_data,
+    }[name]
+    config = OmegaConf.create(
+        {"use_lhotse": True, "int16_audio": True} | ({"pack_sequences": True} if name == "train_ds" else {})
+    )
+    with pytest.raises(ValueError, match="int16_audio was removed"):
+        setup(config)
+
+
+@pytest.mark.unit
 def test_packed_batch_drops_cuts_with_unreadable_audio_only_when_fault_tolerant(asr_model, cuts):
     """Check that a cut whose audio fails to decode raises, or is dropped from the int16 batch with fault-tolerant
     audio loading."""

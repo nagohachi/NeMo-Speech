@@ -15,6 +15,7 @@
 
 """``read_unpadded_audio_rows(prefer_int16=True)`` against the float32 samples that Lhotse reads."""
 
+import tarfile
 from dataclasses import replace
 
 import numpy as np
@@ -26,6 +27,7 @@ from lhotse.audio.source import VideoInfo
 from lhotse.dataset import AudioSamples
 
 from nemo.collections.asr.modules.audio_preprocessing import INT16_AUDIO_SCALE
+from nemo.collections.common.data.lhotse import audio_loading
 from nemo.collections.common.data.lhotse.audio_loading import read_unpadded_audio_rows
 
 SAMPLING_RATE = 16000
@@ -76,64 +78,6 @@ def test_int16_rows_raise_for_a_file_shorter_than_the_cut(tmp_path):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("subtype", ["PCM_24", "FLOAT"])
-def test_a_batch_with_audio_that_is_not_16_bit_pcm_is_read_as_float(tmp_path, subtype):
-    """Check that one file whose samples int16 would quantize makes the whole batch Lhotse's float32 rows, the
-    16-bit PCM file of the batch too."""
-    pcm16_cut = Recording.from_file(_write_audio(tmp_path / "pcm16.wav", 8000)).to_cut()
-    other_cut = Recording.from_file(_write_audio(tmp_path / "other.wav", 8000, subtype=subtype)).to_cut()
-    _assert_read_as_float(CutSet([pcm16_cut, other_cut]), AudioSamples())
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("fault_tolerant", [False, True])
-def test_a_file_that_differs_from_its_recording_is_read_as_lhotse_reads_it(tmp_path, fault_tolerant):
-    """Check that a file whose sampling rate or channel count differs from what its recording declares, which has
-    no exact int16 form, is read by the float32 path: the same rows or the same error as without prefer_int16."""
-    resampled_path = _write_audio(tmp_path / "talk.wav", num_samples=8000)
-    stereo_path = tmp_path / "stereo.wav"
-    soundfile.write(stereo_path, np.zeros((8000, 2), dtype=np.int16), SAMPLING_RATE, subtype="PCM_16")
-    for cut in (
-        _make_recording(resampled_path, num_samples=4000, sampling_rate=8000).to_cut(),
-        _make_recording(stereo_path, num_samples=8000).to_cut(),
-    ):
-        _assert_read_as_float(CutSet([cut]), AudioSamples(fault_tolerant=fault_tolerant))
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("fault_tolerant", [False, True])
-def test_cuts_without_an_exact_int16_form_are_read_as_float(tmp_path, fault_tolerant):
-    """Check that a stereo recording, a file inside a tar archive, audio transforms, a recording with video, a URL
-    source and cuts without a recording of their own are read by the float32 path, next to a 16-bit PCM cut:
-    the same rows or the same error as without prefer_int16."""
-    stereo_path = tmp_path / "stereo.wav"
-    soundfile.write(stereo_path, np.zeros((8000, 2), dtype=np.int16), SAMPLING_RATE, subtype="PCM_16")
-    tar_member = _make_recording(f"{tmp_path}/shard.tar/talk.wav", num_samples=8000).to_cut()
-    stereo_recording = Recording.from_file(stereo_path)
-    mono_recording = Recording.from_file(_write_audio(tmp_path / "talk.wav", num_samples=8000))
-    mono_cut = mono_recording.to_cut()
-    video_source = AudioSource(
-        type="file",
-        channels=[0],
-        source=str(tmp_path / "talk.mp4"),
-        video=VideoInfo(fps=25, num_frames=13, height=8, width=8),
-    )
-    url_source = AudioSource(type="url", channels=[0], source="https://example.invalid/talk.wav")
-    load_audio = AudioSamples(fault_tolerant=fault_tolerant)
-    for cut in (
-        MonoCut("stereo", start=0, duration=0.5, channel=0, recording=stereo_recording),
-        stereo_recording.to_cut(),
-        tar_member,
-        mono_recording.resample(8000).to_cut(),
-        mono_recording.perturb_speed(1.1).to_cut(),
-        replace(mono_recording, id="video", sources=[video_source]).to_cut(),
-        replace(mono_recording, id="url", sources=[url_source]).to_cut(),
-        mono_cut.pad(duration=1.0),
-    ):
-        _assert_read_as_float(CutSet([mono_cut, cut]), load_audio)
-
-
-@pytest.mark.unit
 def test_int16_rows_from_worker_threads_keep_the_order_of_the_cuts_that_load(tmp_path):
     """Check that with num_workers > 0 (the reads run in an executor) the int16 rows still equal the float32 rows of
     whole and partial cuts in order, and a cut whose file is missing is dropped from rows and cuts with
@@ -153,16 +97,125 @@ def test_int16_rows_from_worker_threads_keep_the_order_of_the_cuts_that_load(tmp
         assert torch.equal(int16_row.to(torch.float32) / INT16_AUDIO_SCALE, float_row)
 
 
+# cuts without an exact int16 form, next to a 16-bit PCM cut, and the reason that the fallback warning gives
+FLOAT_FALLBACK_CASES = {
+    "pcm24_file": (lambda tmp_path: _make_subtype_cut(tmp_path, "PCM_24"), "its audio is PCM_24, not 16-bit PCM"),
+    "float_file": (lambda tmp_path: _make_subtype_cut(tmp_path, "FLOAT"), "its audio is FLOAT, not 16-bit PCM"),
+    "sampling_rate_mismatch": (
+        lambda tmp_path: _make_recording(
+            _write_audio(tmp_path / "talk8k.wav", 8000), 4000, sampling_rate=8000
+        ).to_cut(),
+        "1 channel(s) at 16000 Hz, the recording declares 1 channel at 8000 Hz",
+    ),
+    "channel_of_a_stereo_recording": (
+        lambda tmp_path: MonoCut(
+            "stereo", start=0, duration=0.5, channel=0, recording=Recording.from_file(_write_stereo(tmp_path))
+        ),
+        "instead of one mono source",
+    ),
+    "stereo_recording": (
+        lambda tmp_path: Recording.from_file(_write_stereo(tmp_path)).to_cut(),
+        "a MultiCut without a recording of its own",
+    ),
+    "tar_member": (lambda tmp_path: _make_tar_member_cut(tmp_path), "a file inside a tar archive"),
+    "resampled": (lambda tmp_path: _make_mono_recording(tmp_path).resample(8000).to_cut(), "audio transforms"),
+    "speed_perturbed": (
+        lambda tmp_path: _make_mono_recording(tmp_path).perturb_speed(1.1).to_cut(),
+        "audio transforms",
+    ),
+    "padded": (
+        lambda tmp_path: _make_mono_recording(tmp_path).to_cut().pad(duration=1.0),
+        "a MixedCut without a recording of its own",
+    ),
+}
+
+
 @pytest.mark.unit
-def test_a_batch_with_audio_that_is_not_16_bit_pcm_is_read_as_float_from_worker_threads(tmp_path):
-    """Check the float32 fallback when the int16 reads run in worker threads (num_workers > 0)."""
-    cuts = CutSet(
-        [
-            Recording.from_file(_write_audio(tmp_path / "pcm16.wav", 8000)).to_cut(),
-            Recording.from_file(_write_audio(tmp_path / "pcm24.wav", 8000, subtype="PCM_24")).to_cut(),
-        ]
-    )
-    _assert_read_as_float(cuts, AudioSamples(num_workers=2, fault_tolerant=True))
+@pytest.mark.parametrize("case", sorted(FLOAT_FALLBACK_CASES))
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_a_batch_with_a_cut_without_an_exact_int16_form_is_read_as_float(
+    tmp_path, float_fallback_warnings, case, num_workers
+):
+    """Check that one cut without an exact int16 form (another sample format, a file that its recording does not
+    describe, several channels, a tar member, transforms, a MixedCut) makes the whole batch Lhotse's float32 rows,
+    the 16-bit PCM cut of the batch too, and that the warning names the reason."""
+    make_cut, reason = FLOAT_FALLBACK_CASES[case]
+    cuts = CutSet([Recording.from_file(_write_audio(tmp_path / "pcm16.wav", 8000)).to_cut(), make_cut(tmp_path)])
+    load_audio = AudioSamples(num_workers=num_workers)
+
+    rows, read_cuts = read_unpadded_audio_rows(cuts, load_audio, prefer_int16=True)
+
+    float_rows, float_cuts = read_unpadded_audio_rows(cuts, load_audio)
+    assert [cut.id for cut in read_cuts] == [cut.id for cut in float_cuts]
+    assert [row.dtype for row in rows] == [torch.float32, torch.float32]
+    for row, float_row in zip(rows, float_rows, strict=True):
+        assert torch.equal(row, float_row)
+    assert len(float_fallback_warnings) == 1 and reason in float_fallback_warnings[0]
+
+
+@pytest.mark.unit
+def test_a_stereo_file_that_its_recording_declares_mono_raises_as_the_float_path_does(
+    tmp_path, float_fallback_warnings
+):
+    """Check that a stereo file behind a mono recording falls back to the float32 path, which refuses its two-channel
+    rows without mono downmix."""
+    cut = _make_recording(_write_stereo(tmp_path), num_samples=8000).to_cut()
+    with pytest.raises(ValueError, match="Unpadded audio rows require mono_downmix=True"):
+        read_unpadded_audio_rows(CutSet([cut]), AudioSamples(), prefer_int16=True)
+    assert len(float_fallback_warnings) == 1
+    assert "2 channel(s) at 16000 Hz, the recording declares 1 channel" in float_fallback_warnings[0]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "source,reason",
+    [
+        (AudioSource(type="url", channels=[0], source="https://example.invalid/talk.wav"), "of type 'url'"),
+        (
+            AudioSource(
+                type="file", channels=[0], source="talk.mp4", video=VideoInfo(fps=25, num_frames=13, height=8, width=8)
+            ),
+            "a recording with video",
+        ),
+    ],
+    ids=["url", "video"],
+)
+def test_sources_without_an_exact_int16_form_go_to_the_float_path(
+    tmp_path, monkeypatch, float_fallback_warnings, source, reason
+):
+    """Check that a URL source and a recording with video are handed to the float32 reader (a stand-in here, which
+    the test needs no network or video decoder for) before any audio is read as int16."""
+    float_reads = []
+
+    def read_float(cuts, **kwargs):
+        float_reads.append([cut.id for cut in cuts])
+        raise RuntimeError("the float32 reader")
+
+    monkeypatch.setattr(audio_loading, "read_audio_from_cuts", read_float)
+    monkeypatch.setattr(audio_loading, "_read_int16_rows", lambda *args, **kwargs: pytest.fail("read as int16"))
+    cut = replace(_make_mono_recording(tmp_path), id="other", sources=[source]).to_cut()
+    with pytest.raises(RuntimeError, match="the float32 reader"):
+        read_unpadded_audio_rows(CutSet([cut]), AudioSamples(), prefer_int16=True)
+    assert float_reads == [[cut.id]]
+    assert len(float_fallback_warnings) == 1 and reason in float_fallback_warnings[0]
+
+
+@pytest.mark.unit
+def test_the_float_fallback_is_reported_once_per_process(tmp_path, float_fallback_warnings):
+    """Check that only the first batch read as float32 for lack of an int16 form logs the warning."""
+    cuts = CutSet([_make_subtype_cut(tmp_path, "PCM_24")])
+    for _ in range(3):
+        read_unpadded_audio_rows(cuts, AudioSamples(), prefer_int16=True)
+    assert len(float_fallback_warnings) == 1
+
+
+@pytest.fixture
+def float_fallback_warnings(monkeypatch):
+    """Collect the warnings of the float32 fallback, with the once-per-process report reset."""
+    warnings = []
+    monkeypatch.setattr(audio_loading, "_has_warned_about_float_fallback", False)
+    monkeypatch.setattr(audio_loading.logging, "warning", lambda msg, *args, **kwargs: warnings.append(str(msg)))
+    return warnings
 
 
 def _write_audio(path, num_samples, subtype="PCM_16"):
@@ -183,18 +236,23 @@ def _make_recording(path, num_samples, sampling_rate=SAMPLING_RATE):
     )
 
 
-def _assert_read_as_float(cuts, load_audio):
-    """Assert that prefer_int16 reads ``cuts`` as the float32 path does: the same float32 rows and cuts, or the same
-    error."""
-    try:
-        float_rows, float_cuts = read_unpadded_audio_rows(cuts, load_audio)
-    except Exception as error:
-        with pytest.raises(type(error)):
-            read_unpadded_audio_rows(cuts, load_audio, prefer_int16=True)
-        return
-    rows, read_cuts = read_unpadded_audio_rows(cuts, load_audio, prefer_int16=True)
-    assert [cut.id for cut in read_cuts] == [cut.id for cut in float_cuts]
-    assert len(rows) == len(float_rows)
-    for row, float_row in zip(rows, float_rows):
-        assert row.dtype == torch.float32
-        assert torch.equal(row, float_row)
+def _write_stereo(tmp_path):
+    path = tmp_path / "stereo.wav"
+    soundfile.write(path, np.zeros((8000, 2), dtype=np.int16), SAMPLING_RATE, subtype="PCM_16")
+    return str(path)
+
+
+def _make_mono_recording(tmp_path):
+    return Recording.from_file(_write_audio(tmp_path / "talk.wav", num_samples=8000))
+
+
+def _make_subtype_cut(tmp_path, subtype):
+    return Recording.from_file(_write_audio(tmp_path / f"{subtype}.wav", 8000, subtype=subtype)).to_cut()
+
+
+def _make_tar_member_cut(tmp_path):
+    """Return a cut of a 16-bit PCM file inside a tar archive, which Lhotse reads through a ``.tar/`` path."""
+    path = _write_audio(tmp_path / "member.wav", num_samples=8000)
+    with tarfile.open(tmp_path / "shard.tar", "w") as archive:
+        archive.add(path, arcname="member.wav")
+    return _make_recording(f"{tmp_path}/shard.tar/member.wav", num_samples=8000).to_cut()

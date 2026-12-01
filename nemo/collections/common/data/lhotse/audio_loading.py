@@ -68,6 +68,10 @@ def configure_dataset_audio_loading(dataset, enabled: bool):
     return configure(enabled) if callable(configure) else dataset
 
 
+# whether a batch was read as float32 rows for lack of an exact int16 form, which is reported once per process
+_has_warned_about_float_fallback = False
+
+
 def read_unpadded_audio_rows(cuts: CutSet, load_audio: AudioSamples, *, prefer_int16: bool = False):
     """Load the mono waveform of every cut without padded collation.
 
@@ -80,18 +84,26 @@ def read_unpadded_audio_rows(cuts: CutSet, load_audio: AudioSamples, *, prefer_i
     converts them) the float32 samples bit for bit. That holds for mono 16-bit PCM recordings from a file or from
     memory, read as Lhotse would (same offset, sample count and length correction). A batch with another cut
     (several sources or channels, audio transforms such as resampling or speed perturbation, video, other source
-    types, other sample formats, a file that its recording does not describe) is read as float32 rows as a whole.
+    types, other sample formats, a file that its recording does not describe) is read as float32 rows as a whole:
+    the cuts are checked before any audio is read, and the sample format and the layout of a file are checked when
+    it is opened, before its samples are read. The first such batch of the process logs a warning with the reason.
     """
     if load_audio.use_batch_loader and load_audio.ais_batch_loader is not None:
         cuts = load_audio.ais_batch_loader(cuts)
     executor = _get_executor(load_audio.num_workers, executor_type=load_audio._executor_type)
     if prefer_int16:
         cuts = CutSet(list(cuts))  # checked, then read: a lazy CutSet would be consumed by the check
-        if all(_get_int16_unsupported_reason(cut) is None for cut in cuts):
+        fallback_reason = next(
+            (f"cut {cut.id}: {reason}" for cut in cuts if (reason := _get_int16_unsupported_reason(cut)) is not None),
+            None,
+        )
+        if fallback_reason is None:
             try:
                 return _read_int16_rows(cuts, executor, suppress_errors=load_audio.fault_tolerant)
-            except _UnsupportedInt16Audio:
-                pass  # a file whose samples have no exact int16 form: the float32 path reads the batch
+            except _UnsupportedInt16Audio as error:
+                # raised when a file is opened, before its samples are read; read failures propagate or drop the cut
+                fallback_reason = str(error)
+        _warn_about_float_fallback(fallback_reason)
     audios, surviving = read_audio_from_cuts(
         cuts,
         executor=executor,
@@ -108,6 +120,18 @@ def read_unpadded_audio_rows(cuts: CutSet, load_audio: AudioSamples, *, prefer_i
         shapes = [tuple(row.shape) for row in rows]
         raise ValueError(f"Unpadded audio rows require one-dimensional waveforms, got {shapes}.")
     return [row.to(torch.float32) for row in rows], surviving
+
+
+def _warn_about_float_fallback(reason: str):
+    """Log, once per process, that a batch is read as float32 rows instead of int16 rows, and why."""
+    global _has_warned_about_float_fallback
+    if _has_warned_about_float_fallback:
+        return
+    _has_warned_about_float_fallback = True
+    logging.warning(
+        f"A batch has audio without an exact int16 form ({reason}), so it is read as float32 samples; batches that "
+        "have it carry twice the bytes of int16 batches. Other such batches are not reported."
+    )
 
 
 def _read_int16_rows(cuts: CutSet, executor, *, suppress_errors: bool):
