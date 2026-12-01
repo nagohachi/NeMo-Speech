@@ -103,47 +103,46 @@ def _make_conv_forward_fake(
     return x.new_empty(tuple(x.shape))
 
 
-@torch.library.custom_op("nemo_asr::packed_depthwise_conv1d_bwd", mutates_args=(), device_types="cuda")
-def _run_conv_backward(
+@torch.library.custom_op("nemo_asr::packed_depthwise_conv1d_bwd_input", mutates_args=(), device_types="cuda")
+def _run_conv_input_backward(grad_out: Tensor, weight: Tensor, token_slots: Tensor, left_padding: int) -> Tensor:
+    grad_out, weight, token_slots = grad_out.contiguous(), weight.contiguous(), token_slots.contiguous()
+    grad_x = torch.empty_like(grad_out, memory_format=torch.contiguous_format)
+    if grad_out.numel() > 0:
+        _launch_shifted_rows(grad_out, weight, None, token_slots, grad_x, left_padding, mirrored=True)
+    return grad_x
+
+
+@_run_conv_input_backward.register_fake
+def _make_conv_input_backward_fake(grad_out: Tensor, weight: Tensor, token_slots: Tensor, left_padding: int) -> Tensor:
+    del weight, token_slots, left_padding
+    return grad_out.new_empty(tuple(grad_out.shape))
+
+
+@torch.library.custom_op("nemo_asr::packed_depthwise_conv1d_bwd_weight", mutates_args=(), device_types="cuda")
+def _run_conv_weight_backward(
     grad_out: Tensor, x: Tensor, weight: Tensor, token_slots: Tensor, left_padding: int
-) -> tuple[Tensor, Tensor, Tensor]:
+) -> tuple[Tensor, Tensor]:
     grad_out, x = grad_out.contiguous(), x.contiguous()
-    weight, token_slots = weight.contiguous(), token_slots.contiguous()
+    token_slots = token_slots.contiguous()
     num_channels, _, kernel_size = weight.shape
-    grad_x = torch.empty_like(x, memory_format=torch.contiguous_format)
     if x.numel() == 0:
-        return grad_x, weight.new_zeros(tuple(weight.shape)), weight.new_zeros((num_channels,))
-    _launch_shifted_rows(grad_out, weight, None, token_slots, grad_x, left_padding, mirrored=True)
+        return weight.new_zeros(tuple(weight.shape)), weight.new_zeros((num_channels,))
     padded_num_taps = triton.next_power_of_2(kernel_size + 1)
     num_programs = triton.cdiv(x.shape[0], _ROWS_PER_PROGRAM)
     partial_sums = torch.empty((num_programs, padded_num_taps, num_channels), dtype=torch.float32, device=x.device)
-    grid = lambda meta: (num_programs, triton.cdiv(num_channels, meta["BLOCK_C"]))  # noqa: E731
-    # Triton launches in the current CUDA context, not on the tensors' device: pin it for the launch
-    with torch.cuda.device(x.device):
-        _sum_weight_grad_kernel[grid](
-            x,
-            grad_out,
-            token_slots,
-            partial_sums,
-            x.shape[0],
-            num_channels,
-            KERNEL_SIZE=kernel_size,
-            LEFT_PADDING=left_padding,
-            TAPS_PAD=padded_num_taps,
-            ROWS_PER_PROGRAM=_ROWS_PER_PROGRAM,
-        )
+    _launch_weight_grad_sums(x, grad_out, token_slots, partial_sums, kernel_size, left_padding)
     total_sums = partial_sums.sum(dim=0)
     # outputs of a custom op may not alias each other: both gradients are copies out of total_sums
     grad_weight = total_sums[:kernel_size].t().to(weight.dtype, memory_format=torch.contiguous_format, copy=True)
-    return grad_x, grad_weight.reshape(weight.shape), total_sums[kernel_size].to(weight.dtype, copy=True)
+    return grad_weight.reshape(weight.shape), total_sums[kernel_size].to(weight.dtype, copy=True)
 
 
-@_run_conv_backward.register_fake
-def _make_conv_backward_fake(
+@_run_conv_weight_backward.register_fake
+def _make_conv_weight_backward_fake(
     grad_out: Tensor, x: Tensor, weight: Tensor, token_slots: Tensor, left_padding: int
-) -> tuple[Tensor, Tensor, Tensor]:
-    del grad_out, token_slots, left_padding
-    return x.new_empty(tuple(x.shape)), weight.new_empty(tuple(weight.shape)), weight.new_empty((weight.shape[0],))
+) -> tuple[Tensor, Tensor]:
+    del grad_out, x, token_slots, left_padding
+    return weight.new_empty(tuple(weight.shape)), weight.new_empty((weight.shape[0],))
 
 
 def _setup_context(ctx, inputs, output):
@@ -155,11 +154,19 @@ def _setup_context(ctx, inputs, output):
 
 
 def _run_autograd_backward(ctx, grad_out):
+    """Compute only the gradients that autograd asks for: a frozen weight and bias skip the weight-gradient kernel
+    and its partial sums, an input without gradient skips the mirrored convolution."""
     x, weight, token_slots = ctx.saved_tensors
-    grad_x, grad_weight, grad_bias = torch.ops.nemo_asr.packed_depthwise_conv1d_bwd(
-        grad_out, x, weight, token_slots, ctx.left_padding
-    )
-    grad_bias = None if ctx.bias_dtype is None else grad_bias.to(ctx.bias_dtype)
+    needs_grad_x, needs_grad_weight, needs_grad_bias = ctx.needs_input_grad[:3]
+    grad_x = grad_weight = grad_bias = None
+    if needs_grad_x:
+        grad_x = torch.ops.nemo_asr.packed_depthwise_conv1d_bwd_input(grad_out, weight, token_slots, ctx.left_padding)
+    if needs_grad_weight or needs_grad_bias:
+        grad_weight, grad_bias = torch.ops.nemo_asr.packed_depthwise_conv1d_bwd_weight(
+            grad_out, x, weight, token_slots, ctx.left_padding
+        )
+        grad_weight = grad_weight if needs_grad_weight else None
+        grad_bias = grad_bias.to(ctx.bias_dtype) if needs_grad_bias else None
     return grad_x, grad_weight, grad_bias, None, None
 
 
@@ -188,6 +195,25 @@ def _launch_shifted_rows(src, weight, bias, token_slots, out, left_padding, *, m
             LEFT_PADDING=left_padding,
             SIGN=-1 if mirrored else 1,
             HAS_BIAS=bias is not None,
+        )
+
+
+def _launch_weight_grad_sums(x, grad_out, token_slots, partial_sums, kernel_size, left_padding):
+    num_programs, padded_num_taps, num_channels = partial_sums.shape
+    grid = lambda meta: (num_programs, triton.cdiv(num_channels, meta["BLOCK_C"]))  # noqa: E731
+    # Triton launches in the current CUDA context, not on the tensors' device: pin it for the launch
+    with torch.cuda.device(x.device):
+        _sum_weight_grad_kernel[grid](
+            x,
+            grad_out,
+            token_slots,
+            partial_sums,
+            x.shape[0],
+            num_channels,
+            KERNEL_SIZE=kernel_size,
+            LEFT_PADDING=left_padding,
+            TAPS_PAD=padded_num_taps,
+            ROWS_PER_PROGRAM=_ROWS_PER_PROGRAM,
         )
 
 

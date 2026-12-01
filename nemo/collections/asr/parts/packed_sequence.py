@@ -369,7 +369,9 @@ def compile_without_ddp_optimizer(fn):
     """Return ``torch.compile(fn, dynamic=True)``, called with Dynamo's DDP optimizer off.
 
     Inside ``DistributedDataParallel`` the DDP optimizer splits a graph at the gradient bucket boundaries, and it fails
-    on packed graphs, such as those of the packed encoder layers, with BackendCompilerFailed on CUDA (torch 2.12).
+    on packed graphs, such as those of the packed encoder layers, with BackendCompilerFailed on CUDA (torch 2.12):
+    a partition that returns a Python float fails AOTAutograd's ``FakifiedOutWrapper`` with ``AttributeError: 'float'
+    object has no attribute 'meta'`` (https://github.com/pytorch/pytorch/issues/196227, open).
     Compiled whole, such a graph is a small part of the model, so the buckets still fill as its backward finishes.
     """
     if not hasattr(torch._dynamo.config, "optimize_ddp"):

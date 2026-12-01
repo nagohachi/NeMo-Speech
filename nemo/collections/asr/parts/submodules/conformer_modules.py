@@ -568,7 +568,7 @@ class ConformerConvolution(nn.Module):
         x = self.activation(x)
         return self._apply_pointwise(x, self.pointwise_conv2)
 
-    def supports_packed_depthwise_kernel(self) -> bool:
+    def can_run_packed_depthwise_kernel(self) -> bool:
         """Check whether ``forward_packed`` can run the depthwise convolution with the Triton kernel of packed rows
         (on CUDA, in float32, bfloat16 or float16); otherwise it takes the gapped-slot form."""
         return _is_covered_by_packed_depthwise_kernel(self.depthwise_conv)
