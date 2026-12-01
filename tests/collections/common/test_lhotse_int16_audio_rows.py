@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The int16 reader of ``read_unpadded_audio_rows`` against the float32 samples that Lhotse reads."""
+"""``read_unpadded_audio_rows(prefer_int16=True)`` against the float32 samples that Lhotse reads."""
 
 from dataclasses import replace
 
@@ -43,7 +43,7 @@ def test_int16_rows_scale_to_the_float_rows_of_whole_and_partial_cuts(tmp_path, 
     cuts = CutSet([whole_cut, whole_cut.truncate(offset=0.37, duration=0.5), whole_cut.truncate(offset=1.0)])
 
     float_rows, _ = read_unpadded_audio_rows(cuts, AudioSamples())
-    int16_rows, int16_cuts = read_unpadded_audio_rows(cuts, AudioSamples(), int16=True)
+    int16_rows, int16_cuts = read_unpadded_audio_rows(cuts, AudioSamples(), prefer_int16=True)
 
     assert [cut.id for cut in int16_cuts] == [cut.id for cut in cuts]
     assert [row.numel() for row in int16_rows] == [24000, 8000, 8000]
@@ -59,7 +59,7 @@ def test_int16_rows_pad_a_slightly_short_file_as_lhotse_does(tmp_path):
     cuts = CutSet([_make_recording(path, num_samples=16000).to_cut()])
 
     float_rows, _ = read_unpadded_audio_rows(cuts, AudioSamples())
-    int16_rows, _ = read_unpadded_audio_rows(cuts, AudioSamples(), int16=True)
+    int16_rows, _ = read_unpadded_audio_rows(cuts, AudioSamples(), prefer_int16=True)
 
     assert int16_rows[0].numel() == float_rows[0].numel() == 16000
     assert torch.equal(int16_rows[0].to(torch.float32) / INT16_AUDIO_SCALE, float_rows[0])
@@ -72,47 +72,40 @@ def test_int16_rows_raise_for_a_file_shorter_than_the_cut(tmp_path):
     path = _write_audio(tmp_path / "short.wav", num_samples=16000)
     cut = _make_recording(path, num_samples=64000).to_cut().truncate(offset=0.5, duration=2.0)
     with pytest.raises(ValueError, match="requests 2.0 s"):
-        read_unpadded_audio_rows(CutSet([cut]), AudioSamples(), int16=True)
+        read_unpadded_audio_rows(CutSet([cut]), AudioSamples(), prefer_int16=True)
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("fault_tolerant", [False, True])
 @pytest.mark.parametrize("subtype", ["PCM_24", "FLOAT"])
-def test_int16_rows_refuse_audio_that_is_not_16_bit_pcm(tmp_path, subtype, fault_tolerant):
-    """Check that the reader raises for samples that int16 would quantize, also when it drops unreadable cuts."""
-    cuts = CutSet([Recording.from_file(_write_audio(tmp_path / "talk.wav", 8000, subtype=subtype)).to_cut()])
-    with pytest.raises(ValueError, match=f"its audio is {subtype}, not 16-bit PCM"):
-        read_unpadded_audio_rows(cuts, AudioSamples(fault_tolerant=fault_tolerant), int16=True)
+def test_a_batch_with_audio_that_is_not_16_bit_pcm_is_read_as_float(tmp_path, subtype):
+    """Check that one file whose samples int16 would quantize makes the whole batch Lhotse's float32 rows, the
+    16-bit PCM file of the batch too."""
+    pcm16_cut = Recording.from_file(_write_audio(tmp_path / "pcm16.wav", 8000)).to_cut()
+    other_cut = Recording.from_file(_write_audio(tmp_path / "other.wav", 8000, subtype=subtype)).to_cut()
+    _assert_read_as_float(CutSet([pcm16_cut, other_cut]), AudioSamples())
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("fault_tolerant", [False, True])
-def test_int16_rows_refuse_a_file_that_differs_from_its_recording(tmp_path, fault_tolerant):
-    """Check that a sampling rate that differs from the one the recording declares raises, also when the reader
-    drops unreadable cuts."""
-    path = _write_audio(tmp_path / "talk.wav", num_samples=8000)
-    cut = _make_recording(path, num_samples=4000, sampling_rate=8000).to_cut()
-    with pytest.raises(ValueError, match=r"1 channel\(s\) at 16000 Hz, the recording declares 1 channel at 8000 Hz"):
-        read_unpadded_audio_rows(CutSet([cut]), AudioSamples(fault_tolerant=fault_tolerant), int16=True)
+def test_a_file_that_differs_from_its_recording_is_read_as_lhotse_reads_it(tmp_path, fault_tolerant):
+    """Check that a file whose sampling rate or channel count differs from what its recording declares, which has
+    no exact int16 form, is read by the float32 path: the same rows or the same error as without prefer_int16."""
+    resampled_path = _write_audio(tmp_path / "talk.wav", num_samples=8000)
+    stereo_path = tmp_path / "stereo.wav"
+    soundfile.write(stereo_path, np.zeros((8000, 2), dtype=np.int16), SAMPLING_RATE, subtype="PCM_16")
+    for cut in (
+        _make_recording(resampled_path, num_samples=4000, sampling_rate=8000).to_cut(),
+        _make_recording(stereo_path, num_samples=8000).to_cut(),
+    ):
+        _assert_read_as_float(CutSet([cut]), AudioSamples(fault_tolerant=fault_tolerant))
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("fault_tolerant", [False, True])
-def test_int16_rows_refuse_a_stereo_file_that_its_recording_declares_mono(tmp_path, fault_tolerant):
-    """Check that a stereo file behind a recording that declares one channel raises, also when the reader drops
-    unreadable cuts."""
-    path = tmp_path / "stereo.wav"
-    soundfile.write(path, np.zeros((8000, 2), dtype=np.int16), SAMPLING_RATE, subtype="PCM_16")
-    cut = _make_recording(path, num_samples=8000).to_cut()
-    with pytest.raises(ValueError, match=r"2 channel\(s\) at 16000 Hz, the recording declares 1 channel"):
-        read_unpadded_audio_rows(CutSet([cut]), AudioSamples(fault_tolerant=fault_tolerant), int16=True)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("fault_tolerant", [False, True])
-def test_int16_rows_refuse_cuts_they_cannot_read_exactly(tmp_path, fault_tolerant):
+def test_cuts_without_an_exact_int16_form_are_read_as_float(tmp_path, fault_tolerant):
     """Check that a stereo recording, a file inside a tar archive, audio transforms, a recording with video, a URL
-    source and cuts without a recording of their own raise, also when the reader drops unreadable cuts."""
+    source and cuts without a recording of their own are read by the float32 path, next to a 16-bit PCM cut:
+    the same rows or the same error as without prefer_int16."""
     stereo_path = tmp_path / "stereo.wav"
     soundfile.write(stereo_path, np.zeros((8000, 2), dtype=np.int16), SAMPLING_RATE, subtype="PCM_16")
     tar_member = _make_recording(f"{tmp_path}/shard.tar/talk.wav", num_samples=8000).to_cut()
@@ -127,20 +120,17 @@ def test_int16_rows_refuse_cuts_they_cannot_read_exactly(tmp_path, fault_toleran
     )
     url_source = AudioSource(type="url", channels=[0], source="https://example.invalid/talk.wav")
     load_audio = AudioSamples(fault_tolerant=fault_tolerant)
-    for cut, message in (
-        (
-            MonoCut("stereo", start=0, duration=0.5, channel=0, recording=stereo_recording),
-            "instead of one mono source",
-        ),
-        (stereo_recording.to_cut(), "a MultiCut without a recording of its own"),
-        (tar_member, "a file inside a tar archive"),
-        (mono_recording.resample(8000).to_cut(), "audio transforms"),
-        (replace(mono_recording, id="video", sources=[video_source]).to_cut(), "a recording with video"),
-        (replace(mono_recording, id="url", sources=[url_source]).to_cut(), "an audio source of type 'url'"),
-        (mono_cut.pad(duration=1.0), "a MixedCut without a recording of its own"),
+    for cut in (
+        MonoCut("stereo", start=0, duration=0.5, channel=0, recording=stereo_recording),
+        stereo_recording.to_cut(),
+        tar_member,
+        mono_recording.resample(8000).to_cut(),
+        mono_recording.perturb_speed(1.1).to_cut(),
+        replace(mono_recording, id="video", sources=[video_source]).to_cut(),
+        replace(mono_recording, id="url", sources=[url_source]).to_cut(),
+        mono_cut.pad(duration=1.0),
     ):
-        with pytest.raises(ValueError, match=message):
-            read_unpadded_audio_rows(CutSet([cut]), load_audio, int16=True)
+        _assert_read_as_float(CutSet([mono_cut, cut]), load_audio)
 
 
 @pytest.mark.unit
@@ -155,7 +145,7 @@ def test_int16_rows_from_worker_threads_keep_the_order_of_the_cuts_that_load(tmp
     load_audio = AudioSamples(num_workers=2, fault_tolerant=True)
 
     float_rows, _ = read_unpadded_audio_rows(cuts, load_audio)
-    int16_rows, int16_cuts = read_unpadded_audio_rows(cuts, load_audio, int16=True)
+    int16_rows, int16_cuts = read_unpadded_audio_rows(cuts, load_audio, prefer_int16=True)
 
     assert [cut.id for cut in int16_cuts] == [whole_cut.id, cuts[2].id]
     assert [row.numel() for row in int16_rows] == [24000, 8000]
@@ -164,11 +154,15 @@ def test_int16_rows_from_worker_threads_keep_the_order_of_the_cuts_that_load(tmp
 
 
 @pytest.mark.unit
-def test_int16_rows_from_worker_threads_raise_for_audio_that_is_not_16_bit_pcm(tmp_path):
-    """Check that an unsupported file raises from a worker thread too, also with fault-tolerant loading."""
-    cuts = CutSet([Recording.from_file(_write_audio(tmp_path / "talk.wav", 8000, subtype="PCM_24")).to_cut()])
-    with pytest.raises(ValueError, match="not 16-bit PCM"):
-        read_unpadded_audio_rows(cuts, AudioSamples(num_workers=2, fault_tolerant=True), int16=True)
+def test_a_batch_with_audio_that_is_not_16_bit_pcm_is_read_as_float_from_worker_threads(tmp_path):
+    """Check the float32 fallback when the int16 reads run in worker threads (num_workers > 0)."""
+    cuts = CutSet(
+        [
+            Recording.from_file(_write_audio(tmp_path / "pcm16.wav", 8000)).to_cut(),
+            Recording.from_file(_write_audio(tmp_path / "pcm24.wav", 8000, subtype="PCM_24")).to_cut(),
+        ]
+    )
+    _assert_read_as_float(cuts, AudioSamples(num_workers=2, fault_tolerant=True))
 
 
 def _write_audio(path, num_samples, subtype="PCM_16"):
@@ -187,3 +181,20 @@ def _make_recording(path, num_samples, sampling_rate=SAMPLING_RATE):
         num_samples=num_samples,
         duration=num_samples / sampling_rate,
     )
+
+
+def _assert_read_as_float(cuts, load_audio):
+    """Assert that prefer_int16 reads ``cuts`` as the float32 path does: the same float32 rows and cuts, or the same
+    error."""
+    try:
+        float_rows, float_cuts = read_unpadded_audio_rows(cuts, load_audio)
+    except Exception as error:
+        with pytest.raises(type(error)):
+            read_unpadded_audio_rows(cuts, load_audio, prefer_int16=True)
+        return
+    rows, read_cuts = read_unpadded_audio_rows(cuts, load_audio, prefer_int16=True)
+    assert [cut.id for cut in read_cuts] == [cut.id for cut in float_cuts]
+    assert len(rows) == len(float_rows)
+    for row, float_row in zip(rows, float_rows):
+        assert row.dtype == torch.float32
+        assert torch.equal(row, float_row)

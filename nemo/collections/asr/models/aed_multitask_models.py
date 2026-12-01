@@ -657,14 +657,12 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
             # Adding this to support processing audio files of arbitrary length by chunking them into hour-long segments.
             config.cut_into_windows_duration = 3600
             config.cut_into_windows_hop = 3600
-        # pack_sequences and int16_audio configure the dataset, not the Lhotse dataloader (which would log them as
-        # ignored keys); the copy without them is resolved while the config is still attached to the model config
+        # pack_sequences configures the dataset, not the Lhotse dataloader (which would log it as an ignored key);
+        # the copy without it is resolved while the config is still attached to the model config
         pack_sequences = config.get("pack_sequences", False)
-        int16_audio = config.get("int16_audio", False)
-        if "pack_sequences" in config or "int16_audio" in config:
+        if "pack_sequences" in config:
             config = OmegaConf.to_container(config, resolve=True) if isinstance(config, DictConfig) else dict(config)
             config.pop("pack_sequences", None)
-            config.pop("int16_audio", None)
         return get_lhotse_dataloader_from_config(
             config,
             global_rank=global_rank,
@@ -675,8 +673,6 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
                 enable_chunking=enable_chunking,  # <-- enables chunking
                 # token-flat batches for the sequence-packed teacher forcing of training_step
                 pack_sequences=pack_sequences,
-                # int16_audio: keep the packed waveforms as int16 up to the preprocessor
-                int16_audio=int16_audio,
             ),
             tokenizer=self.tokenizer,
         )
@@ -723,7 +719,7 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
         """
         if 'shuffle' not in val_data_config:
             val_data_config['shuffle'] = False
-        _refuse_packed_training_options(val_data_config, "validation_ds")
+        _refuse_sequence_packing(val_data_config, "validation_ds")
 
         # preserve config
         self._update_dataset_config(dataset_name='validation', config=val_data_config)
@@ -740,7 +736,7 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
         """
         if 'shuffle' not in test_data_config:
             test_data_config['shuffle'] = False
-        _refuse_packed_training_options(test_data_config, "test_ds")
+        _refuse_sequence_packing(test_data_config, "test_ds")
 
         # preserve config
         self._update_dataset_config(dataset_name='test', config=test_data_config)
@@ -1707,14 +1703,7 @@ def _check_packed_training_config(model_config: DictConfig, train_data_config: O
     ``train_ds.pack_sequences`` makes ``training_step`` run ``_run_packed_training_step`` on sequence-packed batches.
     The checks read only the configs; ``_check_packed_training_modules`` checks the modules once they exist.
     """
-    if not train_data_config:
-        return
-    if not train_data_config.get("pack_sequences", False):
-        if train_data_config.get("int16_audio", False):
-            raise ValueError(
-                "train_ds.int16_audio needs train_ds.pack_sequences: only the sequence-packed batches carry int16 "
-                "audio, which the preprocessor's forward_packed converts."
-            )
+    if not train_data_config or not train_data_config.get("pack_sequences", False):
         return
     transf_encoder_config = model_config.get("transf_encoder")
     if transf_encoder_config is not None and transf_encoder_config.get("num_layers", 0) > 0:
@@ -1753,11 +1742,10 @@ def _check_packed_training_modules(
         )
 
 
-def _refuse_packed_training_options(config, name: str):
-    """Raise if an evaluation dataset config sets an option that only the packed training step supports."""
-    for key in ("pack_sequences", "int16_audio"):
-        if config.get(key, False):
-            raise ValueError(
-                f"{name}.{key}: only the training step runs on sequence-packed batches (and their int16 audio); "
-                f"evaluation needs padded batches. Remove {key} from this config."
-            )
+def _refuse_sequence_packing(config, name: str):
+    """Raise if an evaluation dataset config asks for sequence packing, which only the training step supports."""
+    if config.get("pack_sequences", False):
+        raise ValueError(
+            f"{name}.pack_sequences: only the training step runs on sequence-packed batches; "
+            "evaluation needs padded batches. Remove pack_sequences from this config."
+        )
