@@ -28,6 +28,7 @@ from tests.collections.asr.numerics_test_utils import calc_rel_error
 CUDA_TRITON_AVAILABLE = torch.cuda.is_available() and TRITON_AVAILABLE
 
 if CUDA_TRITON_AVAILABLE:
+    from nemo.collections.asr.parts.triton import packed_depthwise_conv
     from nemo.collections.asr.parts.triton.packed_depthwise_conv import run_packed_depthwise_conv1d
 
 pytestmark = [
@@ -112,8 +113,6 @@ def test_compiles_without_graph_breaks_for_new_frame_counts():
 def test_backward_computes_only_the_gradients_that_autograd_asks_for(monkeypatch, grad_inputs):
     """Check that a frozen weight and bias skip the weight-gradient kernel and an input without gradient skips the
     mirrored convolution, and that the gradients that are computed equal those of the gapped convolution."""
-    from nemo.collections.asr.parts.triton import packed_depthwise_conv
-
     launches = []
     original_launch_rows, original_launch_weight = (
         packed_depthwise_conv._launch_shifted_rows,
