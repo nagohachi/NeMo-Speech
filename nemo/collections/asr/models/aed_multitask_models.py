@@ -642,12 +642,6 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
 
     def _setup_dataloader_from_config(self, config: Optional[Dict]):
 
-        if "int16_audio" in config:
-            # the option of earlier versions of the packed training, which the Lhotse dataloader would ignore
-            raise ValueError(
-                "int16_audio was removed: sequence-packed batches carry 16-bit PCM audio as int16 without an option. "
-                "Remove int16_audio from this config."
-            )
         if not config.get("use_lhotse", False):
             raise ValueError(
                 "Multi-task model only supports dataloading with Lhotse. "

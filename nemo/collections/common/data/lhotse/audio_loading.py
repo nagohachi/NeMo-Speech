@@ -86,7 +86,9 @@ def read_unpadded_audio_rows(cuts: CutSet, load_audio: AudioSamples, *, prefer_i
     (several sources or channels, audio transforms such as resampling or speed perturbation, video, other source
     types, other sample formats, a file that its recording does not describe) is read as float32 rows as a whole:
     the cuts are checked before any audio is read, and the sample format and the layout of a file are checked when
-    it is opened, before its samples are read. The first such batch of the process logs a warning with the reason.
+    it is opened, before its samples are read. Such a file is found only once the reads have started, so the files
+    of the batch read so far are read again as float32 (checking every header up front would open every file of
+    every batch twice). The first such batch of the process logs a warning with the reason.
     """
     if load_audio.use_batch_loader and load_audio.ais_batch_loader is not None:
         cuts = load_audio.ais_batch_loader(cuts)

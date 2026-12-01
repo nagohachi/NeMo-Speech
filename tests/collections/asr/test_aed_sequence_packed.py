@@ -141,23 +141,6 @@ def test_packed_training_step_gives_the_same_loss_for_int16_and_float_audio(asr_
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("name", ["train_ds", "validation_ds", "test_ds"])
-def test_setup_refuses_the_removed_int16_audio_option(asr_model, name):
-    """Check that a dataset config with int16_audio, the option that packed batches no longer need, raises instead of
-    reaching the Lhotse dataloader as an ignored key."""
-    setup = {
-        "train_ds": asr_model.setup_training_data,
-        "validation_ds": asr_model.setup_validation_data,
-        "test_ds": asr_model.setup_test_data,
-    }[name]
-    config = OmegaConf.create(
-        {"use_lhotse": True, "int16_audio": True} | ({"pack_sequences": True} if name == "train_ds" else {})
-    )
-    with pytest.raises(ValueError, match="int16_audio was removed"):
-        setup(config)
-
-
-@pytest.mark.unit
 def test_packed_batch_drops_cuts_with_unreadable_audio_only_when_fault_tolerant(asr_model, cuts):
     """Check that a cut whose audio fails to decode raises, or is dropped from the int16 batch with fault-tolerant
     audio loading."""
