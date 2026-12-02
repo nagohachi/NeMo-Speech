@@ -36,7 +36,6 @@ from nemo.collections.asr.data.audio_to_text_lhotse_prompted import (
 )
 from nemo.collections.asr.models.aed_multitask_models import EncDecMultiTaskModel
 from nemo.collections.asr.modules.audio_preprocessing import INT16_AUDIO_SCALE
-from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
 from nemo.collections.asr.modules.conv_asr import ConvASRDecoder
 from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
 from nemo.collections.common.data import apply_prompt_format_fn
@@ -59,7 +58,8 @@ def test_packed_batch_matches_padded_batch(asr_model, cuts):
     assert torch.equal(packed.audio_lens, padded.audio_lens)
     assert packed.audio_cu_seqlens.tolist() == [0] + padded.audio_lens.cumsum(0).tolist()
     expected_audio = torch.cat([padded.audio[i, :n] for i, n in enumerate(padded.audio_lens.tolist())])
-    assert torch.equal(packed.audio, expected_audio)
+    # the cuts are 16-bit PCM audio, which the packed batch carries as int16
+    assert torch.equal(packed.audio.to(torch.float32) / INT16_AUDIO_SCALE, expected_audio)
 
     assert torch.equal(packed.prompted_transcript_lens, padded.prompted_transcript_lens)
     assert torch.equal(packed.prompt_lens, padded.prompt_lens)
@@ -74,18 +74,29 @@ def test_packed_batch_matches_padded_batch(asr_model, cuts):
 
 
 @pytest.mark.unit
-def test_int16_audio_packed_batch_scales_to_the_float_batch(asr_model, cuts):
-    """Check that with int16_audio the packed batch carries the 16-bit samples, which divided by INT16_AUDIO_SCALE
-    are the float32 samples."""
-    _, packed_ds = _make_datasets(asr_model)
-    float_batch, int16_batch = packed_ds[cuts], _make_int16_dataset(asr_model)[cuts]
+def test_packed_batch_carries_16_bit_pcm_audio_as_int16(asr_model, cuts):
+    """Check that the packed batch of 16-bit PCM cuts carries their int16 samples, which divided by
+    INT16_AUDIO_SCALE are the float32 samples of the padded batch."""
+    padded_ds, packed_ds = _make_datasets(asr_model)
+    padded, packed = padded_ds[cuts], packed_ds[cuts]
 
-    assert int16_batch.audio.dtype == torch.int16
-    assert torch.equal(int16_batch.audio.to(torch.float32) / INT16_AUDIO_SCALE, float_batch.audio)
-    for name, value in vars(float_batch).items():
-        if torch.is_tensor(value) and name != "audio":
-            assert torch.equal(getattr(int16_batch, name), value), name
-    assert int16_batch.host_audio_lens == float_batch.host_audio_lens
+    assert packed.audio.dtype == torch.int16
+    valid_samples = torch.arange(padded.audio.shape[1])[None, :] < padded.audio_lens[:, None]
+    assert torch.equal(packed.audio.to(torch.float32) / INT16_AUDIO_SCALE, padded.audio[valid_samples])
+
+
+@pytest.mark.unit
+def test_packed_batch_with_a_transformed_cut_carries_float_audio(asr_model, cuts):
+    """Check that a batch with a cut whose samples come out of a transform (here resampling), which has no exact
+    int16 form, carries the float32 samples of the padded batch, also with fault-tolerant audio loading."""
+    cuts = CutSet([cuts[0], cuts[1].resample(8000), cuts[2]])
+    padded_ds, packed_ds = _make_datasets(asr_model)
+    for fault_tolerant in (False, True):
+        padded = padded_ds.with_fault_tolerant_audio_loading(fault_tolerant)[cuts]
+        packed = packed_ds.with_fault_tolerant_audio_loading(fault_tolerant)[cuts]
+        assert packed.audio.dtype == torch.float32
+        valid_samples = torch.arange(padded.audio.shape[1])[None, :] < padded.audio_lens[:, None]
+        assert torch.equal(packed.audio, padded.audio[valid_samples])
 
 
 @pytest.mark.unit
@@ -93,9 +104,10 @@ def test_int16_audio_gives_the_float_features(asr_model, cuts):
     """Check that the packed preprocessor scales int16 audio itself: the features of the float audio, bit for bit."""
     asr_model.eval()
     _, packed_ds = _make_datasets(asr_model)
-    float_features, int16_features = (
-        _calc_packed_features(asr_model, batch) for batch in (packed_ds[cuts], _make_int16_dataset(asr_model)[cuts])
-    )
+    int16_batch = packed_ds[cuts]
+    float_batch = _with_float_audio(packed_ds[cuts])
+    int16_features, float_features = (_calc_packed_features(asr_model, b) for b in (int16_batch, float_batch))
+    assert int16_batch.audio.dtype == torch.int16
     assert torch.equal(int16_features.data, float_features.data)
     assert torch.equal(int16_features.lengths, float_features.lengths)
 
@@ -107,78 +119,34 @@ def test_int16_audio_gives_the_float_features_on_cuda(asr_model, cuts):
     """Check that the int16 audio is scaled on the GPU: the CUDA features of the float audio, bit for bit."""
     asr_model = asr_model.cuda().eval()
     _, packed_ds = _make_datasets(asr_model)
-    float_features, int16_features = (
+    int16_features, float_features = (
         _calc_packed_features(asr_model, _move_to_cuda(batch))
-        for batch in (packed_ds[cuts], _make_int16_dataset(asr_model)[cuts])
+        for batch in (packed_ds[cuts], _with_float_audio(packed_ds[cuts]))
     )
     assert torch.equal(int16_features.data, float_features.data)
 
 
 @pytest.mark.unit
-def test_int16_audio_without_pack_sequences_is_refused_at_setup(asr_model):
-    """Check that the model setup refuses train_ds.int16_audio without pack_sequences before building the loader."""
-    with pytest.raises(ValueError, match="train_ds.int16_audio needs train_ds.pack_sequences"):
-        asr_model.setup_training_data(OmegaConf.create({"use_lhotse": True, "int16_audio": True}))
+def test_packed_training_step_gives_the_same_loss_for_int16_and_float_audio(asr_model_ctc, cuts):
+    """Check that the packed training step of an int16 batch gives the loss of the same batch as float32 samples,
+    the two dtypes that the batches of one run can carry."""
+    asr_model_ctc.eval()
+    _, packed_ds = _make_datasets(asr_model_ctc)
+    int16_batch, float_batch = packed_ds[cuts], _with_float_audio(packed_ds[cuts])
+    with torch.no_grad():
+        int16_loss = asr_model_ctc.training_step(int16_batch, batch_nb=0)["loss"]
+        float_loss = asr_model_ctc.training_step(float_batch, batch_nb=0)["loss"]
+    assert int16_batch.audio.dtype == torch.int16 and float_batch.audio.dtype == torch.float32
+    assert torch.equal(int16_loss, float_loss)
 
 
 @pytest.mark.unit
-def test_model_build_refuses_int16_audio_without_pack_sequences_before_the_encoder(
-    tmp_path, monkeypatch, asr_model, cuts
-):
-    """Check that building the model from a config with train_ds.int16_audio but no pack_sequences raises when
-    ModelPT.__init__ sets up the training data, before the encoder is built: a config error needs no modules."""
-    encoders_built = []
-    encoder_init = ConformerEncoder.__init__
-    monkeypatch.setattr(
-        ConformerEncoder,
-        "__init__",
-        lambda self, *args, **kwargs: encoders_built.append(1) or encoder_init(self, *args, **kwargs),
-    )
-    cfg = asr_model.cfg.copy()
-    with open_dict(cfg):
-        cfg.train_ds = _make_loader_config(_save_cuts(cuts, tmp_path), pin_memory=False)
-        cfg.train_ds.pop("pack_sequences", None)
-        cfg.train_ds.int16_audio = True
-    with pytest.raises(ValueError, match="train_ds.int16_audio needs train_ds.pack_sequences"):
-        EncDecMultiTaskModel(cfg=cfg)
-    assert not encoders_built
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("name", ["validation_ds", "test_ds"])
-def test_evaluation_data_refuses_int16_audio(asr_model, name):
-    """Check that evaluation datasets refuse int16_audio, which only the packed training batches carry."""
-    config = OmegaConf.create({"use_lhotse": True, "int16_audio": True})
-    setup = asr_model.setup_validation_data if name == "validation_ds" else asr_model.setup_test_data
-    with pytest.raises(ValueError, match=f"{name}.int16_audio"):
-        setup(config)
-
-
-@pytest.mark.unit
-def test_int16_audio_needs_pack_sequences(asr_model):
-    """Check that int16_audio without pack_sequences raises: only the packed batches carry int16 audio."""
-    with pytest.raises(ValueError, match="int16_audio needs pack_sequences"):
-        PromptedAudioToTextLhotseDataset(
-            tokenizer=asr_model.tokenizer, prompt=CanaryPromptFormatter(asr_model.tokenizer), int16_audio=True
-        )
-
-
-@pytest.mark.unit
-def test_int16_audio_refuses_cuts_it_cannot_read_as_lhotse_does(asr_model, cuts):
-    """Check that the reader raises for a cut whose float samples come out of a transform (here resampling), which
-    has no exact int16 form, even when it drops cuts with unreadable audio."""
-    dataset = _make_int16_dataset(asr_model)
-    for fault_tolerant in (False, True):
-        with pytest.raises(ValueError, match="audio transforms"):
-            dataset.with_fault_tolerant_audio_loading(fault_tolerant)[cuts.resample(8000)]
-
-
-@pytest.mark.unit
-def test_int16_audio_drops_unreadable_cuts_only_when_fault_tolerant(asr_model, cuts):
-    """Check that a cut whose audio fails to decode raises, or is dropped with fault-tolerant audio loading."""
+def test_packed_batch_drops_cuts_with_unreadable_audio_only_when_fault_tolerant(asr_model, cuts):
+    """Check that a cut whose audio fails to decode raises, or is dropped from the int16 batch with fault-tolerant
+    audio loading."""
     cuts = cuts.to_eager()
     cuts[1].recording.sources[0].source = b"not audio"
-    dataset = _make_int16_dataset(asr_model)
+    _, dataset = _make_datasets(asr_model)
     with pytest.raises(soundfile.LibsndfileError):
         dataset.with_fault_tolerant_audio_loading(False)[cuts]
     batch = dataset.with_fault_tolerant_audio_loading(True)[cuts]
@@ -644,20 +612,18 @@ def test_packed_training_loader_through_model_setup(tmp_path, monkeypatch, asr_m
 
 
 @pytest.mark.unit
-def test_int16_audio_through_model_setup(tmp_path, asr_model, cuts):
-    """Check that train_ds.int16_audio reaches the dataset of the model setup, which reads the audio files as int16."""
+def test_packed_loader_through_model_setup_reads_int16_audio(tmp_path, asr_model, cuts):
+    """Check that the training loader of the model setup reads the 16-bit PCM audio files as int16."""
     path = _save_cuts(cuts, tmp_path)
-    config = _make_loader_config(path, pin_memory=False)
-    config.int16_audio = True
-
-    asr_model.setup_training_data(config)
+    asr_model.setup_training_data(_make_loader_config(path, pin_memory=False))
     batch = next(iter(asr_model._train_dl))
 
-    expected = PromptedAudioToTextLhotseDataset(
-        tokenizer=asr_model.tokenizer, prompt=asr_model.prompt, pack_sequences=True
-    )[CutSet.from_file(path)]
     assert batch.audio.dtype == torch.int16
-    assert torch.equal(batch.audio.to(torch.float32) / INT16_AUDIO_SCALE, expected.audio)
+    padded = PromptedAudioToTextLhotseDataset(tokenizer=asr_model.tokenizer, prompt=asr_model.prompt)[
+        CutSet.from_file(path)
+    ]
+    valid_samples = torch.arange(padded.audio.shape[1])[None, :] < padded.audio_lens[:, None]
+    assert torch.equal(batch.audio.to(torch.float32) / INT16_AUDIO_SCALE, padded.audio[valid_samples])
 
 
 @pytest.mark.unit
@@ -785,10 +751,10 @@ def _calc_packed_features(model, batch):
         )
 
 
-def _make_int16_dataset(model):
-    return PromptedAudioToTextLhotseDataset(
-        tokenizer=model.tokenizer, prompt=CanaryPromptFormatter(model.tokenizer), pack_sequences=True, int16_audio=True
-    )
+def _with_float_audio(batch):
+    """Return ``batch`` with its int16 audio as the float32 samples it stands for."""
+    batch.audio = batch.audio.to(torch.float32) / INT16_AUDIO_SCALE
+    return batch
 
 
 def _move_to_cuda(batch):
